@@ -1504,6 +1504,13 @@ function isNetworkError(e) {
   return /fetch failed|ENOTFOUND|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ETIMEDOUT|socket disconnected|secure TLS|self.signed|certificate/i.test(parts);
 }
 
+/** 上游超时：AbortSignal.timeout 抛 TimeoutError / AbortError，不该被当成 500 内部错误。 */
+function isTimeoutError(e) {
+  if (!e) return false;
+  if (e.name === 'TimeoutError' || e.name === 'AbortError') return true;
+  return /timeout|timed out|aborted/i.test(`${e.message || ''} ${e.code || ''}`);
+}
+
 function networkErrorHint(e) {
   const cause = (e && e.cause && (e.cause.message || e.cause.code)) || (e && e.message) || '未知网络错误';
   return `无法连接上游（${String(cause).slice(0, 120)}）。本地代理本身是正常的；`
@@ -2217,6 +2224,21 @@ function isOverLimit(o) {
   return bits.length ? OVER_LIMIT_RE.test(bits.join(' ')) : false;
 }
 
+// ---------- 单条输入字符上限（修复 #4）----------
+/**
+ * 上游对「整段提示词」有字符硬限。实测（deepseek-v4.1-flash，无工具）：
+ *   29,562 字符 → 正常回答；29,600 字符 → success:false（旧版被伪装成 200 + finish_reason:stop）。
+ * 带工具时上限进一步下降：1 个工具 ≈ 28,750；5 个工具 ≈ 27,575，
+ * 拟合式：上限 ≈ 29,580 − 525 − 290 × (工具数 − 1)。
+ *
+ * 这里在**请求入口**按「本轮用户消息长度」预检，超限直接 413 并给出可执行建议，
+ * 不再把注定失败的请求送上上游（那要白等 1–5 秒，还只能拿回一个错误）。
+ * 阈值取「无工具时的绝对上限」29500，所以**不会误杀**本来能成功的请求：
+ * 带工具时真实上限更低，那部分仍交给上游判定（现在会正确返回 502 而不是假 200）。
+ * MAX_INPUT_CHARS=0 关闭预检。
+ */
+const MAX_INPUT_CHARS = Math.max(0, Number(process.env.MAX_INPUT_CHARS ?? 29500));
+
 const safeJson = (s) => {
   try { return JSON.parse(s); } catch { return null; }
 };
@@ -2445,7 +2467,17 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
           decided = true;
           break;
         }
-        if (o && o.success === false) { decided = true; break; }   // 其它错误：原样透传
+        if (o && o.success === false) {
+          // 【修复 #3】上游业务错误（非超长）：此刻**还没往客户端写过任何字节**，
+          // 直接按错误返回即可，绝不能让它继续流进 5124/5625 的汇总逻辑——
+          // 那会把错误文本拼进正文，客户端拿到的是 200 + "[上游错误]…" + finish_reason:stop。
+          const em = o.message || o.msg || o.error?.message || o.errMsg
+            || o.data?.flowResult?.errorMsg || o.data?.flowResult?.errorMessage
+            || '上游返回失败（success:false）';
+          try { await rd.cancel(); } catch {}
+          console.warn('[upstream] 预读阶段命中 success:false →', String(em).slice(0, 120));
+          return { ok: false, status: 502, msg: String(em).slice(0, 300), code: 'upstream_error' };
+        }
         // 意图卡片：正文/思考都为空，只有技能推荐。此时还没写客户端一个字节，可以重试。
         if (o && isIntentCard(o)) { verdict = 'card'; decided = true; break; }
         // 空回答（finishReason=stop 但没有任何内容）：上游偶发，同样在这里拦下重试，
@@ -4844,6 +4876,26 @@ document.getElementById('s').onclick=async()=>{
       // 机器任务（生成标题/摘要等）：不套云盘人设，也不给工具。
       const machineTask = looksLikeMachineTask(messages, callerSentTools);
       if (machineTask) dlog('machine-task detected → 使用极简系统指令');
+      // 【修复 #4】单条输入字符预检：超限直接 413，别送上去白等一轮再拿回一个错误。
+      // 阈值 29500 = 实测「无工具」时的绝对上限，因此不会误杀本来能成功的请求；
+      // 带工具时真实上限更低（每多一个工具约 −290 字符），那部分仍交上游判定——现在会正确返回 502。
+      if (MAX_INPUT_CHARS && !machineTask) {
+        const turnText = (() => {
+          for (let i = messages.length - 1; i >= 0; i--) {
+            if (messages[i]?.role === 'user') return contentToText(messages[i].content);
+          }
+          return '';
+        })();
+        if (turnText.length > MAX_INPUT_CHARS) {
+          const toolReserve = tools.length ? 525 + 290 * (tools.length - 1) : 0;
+          console.warn(`[input] 本轮 ${turnText.length} 字符 > 上限 ${MAX_INPUT_CHARS}（工具 ${tools.length} 个）→ 413`);
+          return bad(res, 413,
+            `本轮输入 ${turnText.length} 字符，超过单条消息上限 ${MAX_INPUT_CHARS} 字符。`
+            + (tools.length ? `带 ${tools.length} 个工具时实际上限更低（约 ${Math.max(1000, MAX_INPUT_CHARS - toolReserve)} 字符）。` : '')
+            + ' 请拆成多轮，或把长文本作为附件上传（POST /v1/files），附件不占提示词预算。',
+            'invalid_request_error', 'input_too_long');
+        }
+      }
       // 身份覆盖：默认所有对话任务都挂；机器任务（标题）不加。
       // 单请求可用 x-mcloud-identity: off 关闭。
       const identity = machineTask ? '' : identityForRequest({ headers: req.headers, tools: incoming }, model);
@@ -5120,8 +5172,10 @@ document.getElementById('s').onclick=async()=>{
           if (r.reasoning && thinking) reasoningAll += r.reasoning;
           if (r.text) out += delta(r.text);
         }
-        // 上游报错但已有部分内容：把错误接在正文后面，不要静默丢弃
-        if (err) out += `${out ? '\n\n' : ''}[上游错误] ${err}`;
+        // 上游报错但已有部分内容：把错误接在正文后面，不要静默丢弃。
+        // 【修复 #3】但正文为空时**绝不**拼成正文——那正是「200 + [上游错误] + stop」的来源；
+        // 空正文的情况由下面 err && !out 的分支按 502 / 超时 504 返回。
+        if (err && out) out += `\n\n[上游错误] ${err}`;
         if (realModelSeen) dlog('真实模型:', realModelSeen, '→', model);
         if (realModelSeen && realModelSeen !== model) {
           // 只有真漂移了才让下一轮重新核对/切换（避免每轮都白付一次 500ms+ 的往返）
@@ -5131,6 +5185,14 @@ document.getElementById('s').onclick=async()=>{
           console.log('[switch] 真实模型与请求不一致（' + realModelSeen + ' ≠ ' + model + '）→ 已作废缓存，下一轮重切');
         }
         dlog('非流式汇总 out 长度:', out.length, 'err:', err || '(无)');
+        // 【修复 #3】上游报错且一个字都没产出：按错误返回（502 / 超时 504），不再伪装成正常回答。
+        // machineTask 也走这里，顺带修掉「会话标题被写成 [上游错误] …」的问题。
+        if (err && !out) {
+          const timedOut = isTimeoutError({ name: '', message: err });
+          console.warn('[nonstream] 上游报错且无正文 →', timedOut ? 504 : 502, err);
+          return bad(res, timedOut ? 504 : 502, `上游错误：${err}`, 'upstream_error',
+            timedOut ? 'upstream_timeout' : 'upstream_error');
+        }
 
         const resolved = await resolveToolTurn(out, { messages, tools: machineTask ? [] : tools, callerToolNames, model, thinking, webSearch, budget, tries, identity });
         // 【失忆循环拦截】非流式路径：同一工具 + 同一参数已出现 ≥REPEAT_CALL_LIMIT 次时不再放行
@@ -5622,7 +5684,20 @@ document.getElementById('s').onclick=async()=>{
         chunk({ content: '\n\n[已中断：模型输出陷入重复循环，本轮回答已截断。可以直接重试或换个问法。]' });
       }
 
-      if (!fullText && err) chunk({ content: `[上游错误] ${err}` });
+      // 【修复 #3】上游业务错误：发结构化 error 帧 + [DONE]，**不补 finish_reason:'stop'**。
+      // 旧行为有两个毛病：正文为空时把错误写进 delta.content 再补 stop（把失败伪装成正常结束）；
+      // 正文非空时则把错误整个静默丢弃（客户端根本不知道这一轮其实是断的）。
+      if (err) {
+        const timedOut = isTimeoutError({ name: '', message: err });
+        console.warn('[stream] 上游业务错误 → 结构化错误帧:', err);
+        try {
+          send({ id, object: 'chat.completion.chunk', created, model,
+            error: { message: '上游错误：' + err, type: 'upstream_error',
+              code: timedOut ? 'upstream_timeout' : 'upstream_error' } });
+          res.write('data: [DONE]\n\n');
+        } catch {}
+        return res.end();
+      }
       chunk({}, 'stop');
       usageChunk();
       res.write('data: [DONE]\n\n');
@@ -5634,6 +5709,9 @@ document.getElementById('s').onclick=async()=>{
     console.error('[error]', e);
     if (res.headersSent) {
       try { res.end(); } catch {}
+    } else if (isTimeoutError(e)) {
+      // 【修复 #3 / P10】上游超时是 504，不是 500：README 承诺过，客户端也靠它区分「慢」和「坏」。
+      bad(res, 504, `上游超时：${e.message || e.name || 'timeout'}`, 'upstream_error', 'upstream_timeout');
     } else if (isNetworkError(e)) {
       bad(res, 502, networkErrorHint(e), 'upstream_unreachable');
     } else bad(res, 500, e.message || 'internal error', 'internal_error');
