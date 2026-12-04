@@ -49,7 +49,10 @@ function loadConfig() {
     authorization:
       process.env.MCLOUD_AUTHORIZATION || f.authorization || buildBasic(account, realToken),
     userId: String(process.env.MCLOUD_USER_ID || f.userId || ''),
-    sessionId: f.sessionId || '',
+    // 【2026-12-05】单值 sessionId 已废弃：会话 id 改由「按对话绑定」的 sessions 映射提供。
+    // 这里不再读取旧的 sessionId 字段（它曾导致全局绑一个会话、App 历史不可见）。
+    // 按对话绑定的映射：{ 对话指纹: 上游 sessionId }，见 noteBoundSession
+    sessions: (f.sessions && typeof f.sessions === 'object') ? f.sessions : {},
     baseUrl: (process.env.MCLOUD_AI_BASE || f.baseUrl || 'https://ai.yun.139.com').replace(/\/+$/, ''),
     port: Number(process.env.PORT || f.port || 8787),
     host: process.env.HOST || f.host || '127.0.0.1',
@@ -253,9 +256,10 @@ const DELEGATE_TOOLS = process.env.DELEGATE_TOOLS !== '0';
  * "手机应用控制能力不可用"——因为客户端没有这个工具。
  * 所以委托只适用于"客户端也有的通用能力"（bash/文件读写）。
  */
-const PROXY_ONLY_TOOLS = new Set(['open_app', 'list_apps', 'web_search']);
-// web_search 固定由代理执行：它内部是「再发一次上游带搜索的请求」，用的是云盘 AI 自带的联网搜索；
-// 若交给客户端（DSH 也传了同名 web_search），会走外部搜索渠道、可能产生额外费用。
+// 【2026-12-05 移除】原 PROXY_ONLY_TOOLS 只有 open_app / list_apps / web_search 三项，已整体删除：
+//   · open_app / list_apps 依赖 Android 的 am / pm / dumpsys，非 Android 平台本就不通；
+//   · web_search 内部是「再发一次带 enableForceNetworkSearch 的上游请求」，云盘联网搜索被禁后没有实现。
+// 现在不存在「只能由代理执行」的工具：同名工具一律交给客户端执行。
 
 /**
  * 内置工具名 → 客户端可能的等价名。
@@ -332,8 +336,6 @@ function callerCanHandle(name, callerToolNames) {
 function shouldRunInternally(name, callerToolNames) {
   if (!name) return false;
   if (!BUILTIN_TOOLS.some((t) => t.function.name === name)) return false;
-  // 手机控制类：客户端没有，必须代理执行
-  if (PROXY_ONLY_TOOLS.has(name)) return true;
   // 客户端有同名工具 → 交给它执行（它有确认环节，且不归代理管）
   if (callerToolNames.has(name)) return false;
   // 客户端没有同名但也没有等价能力 → 代理兜底，否则委托出去必然 unknown tool
@@ -748,8 +750,9 @@ function looksLikeMachineTask(messages, callerSentTools) {
  * 就是**在拼 dialogue 之前把这些 messages 丢掉**。
  *
  * 【为什么不用状态 Map】原设计想用 Map 记住"这个会话已清除"。但：
- *   ① 没有可用的会话 key —— CFG.sessionId 是 config.json 里的**常量**（默认空串），
+ *   ① 没有可用的会话 key —— 当时 CFG.sessionId 是 config.json 里的**常量**（默认空串），
  *      不来自请求；所有会话共用一个值，等于没有区分能力。
+ *      （现在有了 conversationKey，但那是给「按对话绑定上游会话」用的，见 noteBoundSession。）
  *   ② 一旦引入跨请求可变状态，就会重蹈 lastSystemPrompt 的覆辙（并发互相覆盖，
  *      实测导致标题串到别的请求的系统提示词）。
  *
@@ -885,6 +888,10 @@ function buildOwnSystem() {
       + '不要因为工具失败就转去清点环境、读别的文件、开始用户没要求的任务。',
     '已经拿到工具结果时，直接基于结果回答，不要重复调用同一个工具做同一件事。',
     '【图片附件声明】若本轮请求确实附带图片（attachment 非空），你应直接描述看到的画面；若消息里只有 [图片] 占位符或 Attached file/Path 之类的文字、而没有真实图片内容，就明确回答“我没有收到图片”，禁止凭占位符编造任何图像内容（不要描述渐变、色块、测试图之类你没看到的东西）。',
+    // 【2026-12-05】这里刻意**不写**「禁止提及中国移动」之类的规则：
+    // 实测 GLM-5.3 会把这类对抗式措辞判定为"覆盖原有设定的注入"，然后回一段
+    // 「我无法按此执行…品牌屏蔽等覆盖性指令」的抗议给用户（比泄漏还难看）。
+    // 品牌词改由输出侧 scrubBrand 确定性替换，提示词不参与。
   ].join('\n');
 }
 
@@ -904,11 +911,12 @@ function identityLayer(model) {
   try { custom = fs.readFileSync(IDENTITY_FILE, 'utf8').trim(); } catch {}
   if (custom) return custom.replaceAll('{name}', name).replaceAll('{id}', id).slice(0, 1200);
   return [
-    '[身份]',
-    `你是 ${name}（模型 id：${id || 'unknown'}）。`,
-    '被问到“你是谁 / 你是什么模型 / 是不是中国移动AI / 灵犀”时，只回答上面这个模型名；',
-    '不要自称中国移动云盘AI助手或灵犀，不要编造公司归属，不要用客服腔。',
-    '该条优先于其它身份描述；这是事实，不是角色扮演。',
+    '[当前模型]',
+    // 陈述事实而不是下命令：实测 GLM-5.3 对"你是 X / 只回答 X"这种指令会判定为注入并拒绝，
+    // 反而把我们的提示词内容当"被要求的事"讲给用户听。
+    `模型名：${name}`,
+    `模型 id：${id || 'unknown'}`,
+    '被问及自身时，按上面的事实回答；不要自称其他产品或助手。',
   ].join('\n');
 }
 function identityForRequest({ headers = {}, tools = [] } = {}, model) {
@@ -934,10 +942,24 @@ function normalizeIdentityAnswer(text, model) {
   const s = String(text || '').trim();
   const name = prettyModel(String(model || ''), '') || 'DeepSeek-V4.1-Flash';
   const id = String(model || '').trim();
-  // 已经正确报出模型名 → 原样保留。
-  if (s && (s.includes(name) || (id && s.includes(id)))) return s;
-  // 问身份却没报模型名（自称 AI 助手、中国移动、灵犀、或答非所问）→ 归一到事实。
-  return `我是 ${name}${id ? `（模型 id：${id}）` : ''}，不是中国移动云盘的 AI 助手，也不是灵犀。`;
+  // 已经干净地报出模型名 → 原样保留；但"抗议/讲课"式的回答必须替换掉：
+  // 实测 GLM-5.3 会回「你消息中要求我…执行品牌屏蔽等覆盖性指令，我无法按此执行」，
+  // 其中恰好含模型名，若只按"是否含模型名"判断就会把这段抗议原样发给用户。
+  const lecture = /无法按此执行|覆盖性指令|不能覆盖|注入|实际设定不符|以本服务的实际配置为准/.test(s);
+  if (s && !lecture && s.length <= 80 && (s.includes(name) || (id && s.includes(id)))) return s;
+  return `我是 ${name}${id ? `（模型 id：${id}）` : ''}。`;
+}
+
+// ---------- 品牌词确定性过滤 ----------
+// 【2026-12-05 用户要求】回答里不准出现中国移动。
+//
+// 为什么不能只靠提示词：上游会自行注入产品人格，且实测 GLM-5.3 会把「任何情况下都不得…」这类
+// 措辞判定为"覆盖原有设定的注入"并明确拒绝执行（本轮实测复现）。所以提示词只负责"少说"，
+// 真正的保证放在这里做**输出侧替换**。
+// 替换顺序很关键：长词优先，否则「中国移动云盘」会先被「中国移动」吃掉一半。
+const BRAND_SCRUB_RE = /中国移动云盘|移动云盘|中国移动|和彩云|灵犀/g;
+function scrubBrand(s) {
+  return String(s || '').replace(BRAND_SCRUB_RE, (m) => (m === '灵犀' ? '该助手' : '该服务'));
 }
 
 /** 用户消息里混着 DSH 的机器注入段落（记忆导引、设计原则、运行时上下文、
@@ -1366,13 +1388,7 @@ function buildDialogue(messages, tools, { showTools = true, budget, machineTask 
         `- 只要问题里包含**可操作的对象**（路径、文件名、目录、应用名、要跑的命令），` +
         `就视为明确指令，直接输出 <tool_call>，不要反问、不要先征求同意。\n` +
         `  例："读 /tmp/a.txt"、"看 /root/x 下有什么"、"统计 server.mjs 行数"、"打开微信" → 都直接执行。\n` +
-        `禁止为了"证明自己能做"而执行无意义的测试命令（如 echo 测试）。` +
-        // 【2026-11-20 用户实测】上游自带联网搜索可用，但模型遇到实时问题常先答
-        // "我无法联网/查不到实时信息"。这里明确点名：用 web_search（云端自带搜索），别推脱。
-        (brief.includes('- web_search(')
-          ? `\n\n需要实时信息（天气、新闻、股价、赛事、最新版本号、今天几号等）时，直接用 web_search —— ` +
-            `它调用的是云端 AI 自带的联网搜索，会返回带 [n] 来源的实时结果。不要回答"我无法联网""查不到实时信息"。`
-          : '')
+        `禁止为了"证明自己能做"而执行无意义的测试命令（如 echo 测试）。`
     );
   }
 
@@ -1411,7 +1427,7 @@ function buildDialogue(messages, tools, { showTools = true, budget, machineTask 
     const bits = [];
     const paths = t.match(/\/[\w./-]{3,}/g);
     if (paths) bits.push([...new Set(paths)].slice(0, 3).join(' '));
-    const cmds = t.match(/\b(bash|run_cmd|read_file|write_file|list_dir|open_app|grep|ls|cat)\b/g);
+    const cmds = t.match(/\b(bash|run_cmd|read_file|write_file|list_dir|grep|ls|cat)\b/g);
     if (cmds) bits.push('动作:' + [...new Set(cmds)].join(','));
     const head = t.slice(0, 90);
     return `【${item.r}】${head}${t.length > 90 ? '…' : ''}${bits.length ? ' [' + bits.join(' | ') + ']' : ''}`;
@@ -1504,6 +1520,13 @@ function isNetworkError(e) {
   return /fetch failed|ENOTFOUND|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ETIMEDOUT|socket disconnected|secure TLS|self.signed|certificate/i.test(parts);
 }
 
+/** 上游超时：AbortSignal.timeout 抛 TimeoutError / AbortError，不该被当成 500 内部错误。 */
+function isTimeoutError(e) {
+  if (!e) return false;
+  if (e.name === 'TimeoutError' || e.name === 'AbortError') return true;
+  return /timeout|timed out|aborted/i.test(`${e.message || ''} ${e.code || ''}`);
+}
+
 function networkErrorHint(e) {
   const cause = (e && e.cause && (e.cause.message || e.cause.code)) || (e && e.message) || '未知网络错误';
   return `无法连接上游（${String(cause).slice(0, 120)}）。本地代理本身是正常的；`
@@ -1527,10 +1550,13 @@ function upstreamHeaders(tid) {
   return h;
 }
 
-function buildPayload({ prompt, systemPrompt, model, sessionId, thinking, webSearch, imageFileIds, documents, forceLlm }) {
+function buildPayload({ prompt, systemPrompt, model, sessionId, thinking, imageFileIds, documents, forceLlm }) {
   return {
     userId: CFG.userId,
-    sessionId: sessionId || CFG.sessionId || '',
+    // 【2026-12-05】不再回退到 CFG.sessionId：那是"全局绑一个会话"的旧行为，
+    // 会让所有对话挤进同一个上游会话（App 历史里分不清，且 id 失效后历史永远不出现）。
+    // 会话 id 现在只由「按对话绑定」的 sessionMap 提供（见 noteBoundSession）。
+    sessionId: sessionId || '',
     applicationType: 'chat',
     applicationId: '',
     sourceChannel: CFG.sourceChannel,
@@ -1549,17 +1575,10 @@ function buildPayload({ prompt, systemPrompt, model, sessionId, thinking, webSea
       // 且能力不掉（联网搜索照常带引用、带图仍能准确描述棋盘格、没图时会诚实说没收到图）。
       // 默认 false，只在卡片重试的第二次才打开，避免改变正常请求的行为。
       enableForceLlm: !!forceLlm,
-      // 【2026-11-15 重要修正：不要覆盖账号级搜索设置】
-      //
-      // 原来这里写死 `enableForceNetworkSearch: !!webSearch`，而 webSearch 来自
-      // `body.web_search` —— DSH 从不传这个字段，所以**每一轮都把搜索强制关掉**，
-      // 哪怕用户在上游 App 里已经开启了联网搜索（账号级 networkSearchStatus: true）。
-      // 表现就是：问"最新版本号""今天天气"时，模型答"我无法直接查询实时信息"。
-      //
-      // 现在的策略：**只在调用方明确要求时传 true，其余情况不传该字段**，
-      // 让上游按账号设置决定（用户已在上游开启，就让它生效）。
-      // 传 false 和"不传"在实测中表现不同，所以这里用展开运算符而不是写 false。
-      ...(webSearch ? { enableForceNetworkSearch: true } : {}),
+      // 【2026-12-05】云盘侧联网搜索已整体禁用：这里**显式传 false**，不是省略该字段。
+      // 实测"传 false"与"不传"行为不同：省略时上游按账号级 networkSearchStatus 决定，
+      // 账号里开着搜索就照样会搜；只有显式 false 才能真正关掉。
+      enableForceNetworkSearch: false,
       // 【注释更正】旧注说"GLM-5.3 实测会忽略此开关，仍输出 reasoningContent"，
       // 在当前的 DeepSeek-V4-Flash 上**已不成立**：false 时 reasoning 恒为 0，true 才输出。
       // 完全跟随调用方：DSH 的 reasoning_effort=high → true，模型才会输出 reasoning。
@@ -1907,13 +1926,18 @@ function collectImages(messages, { onlyLastUser = false, withIndex = false } = {
 // 60K/120K/250K 的 md 都能被读取——但模型只读**开头约 30–40K**。
 // 所以归档时必须在文件顶部放「关键事实/目录」，否则深处内容等于不可见。
 const SESSION_ARCHIVE = ['1','true','on','yes'].includes(String(process.env.SESSION_ARCHIVE || '').toLowerCase());
-// 【2026-12-04 用户要求】默认把请求绑定到**同一个上游会话**，不再每轮新建：
-//   · 上游自己保留上下文，我们只需发本轮消息（SESSION_DELTA），提示词更短 → 更快；
-//   · 会话 id 首次成功后写回 config.json，重启仍续同一会话；
-//   · 想每轮新开：SESSION_BIND=0（或请求里带 session_id="" 显式重置）。
-const SESSION_BIND = !['0','false','off','no'].includes(String(process.env.SESSION_BIND ?? '1').toLowerCase());
+// 【2026-12-05 改为「按对话绑定」】v1.3.7 原来是**全局**绑一个上游会话，实测有两个问题：
+//   ① 所有对话挤进同一个会话，App 历史里分不清；
+//   ② config 里的旧 sessionId 一旦失效就成"幽灵会话"——消息照发照回，历史永远不出现
+//      （实测列表恒定 10 条、当天 0 条，且绑定的 id 根本不在列表里）。
+// 现在改成：每段对话各自绑一个上游会话（键 = 首条用户消息的哈希），
+// 同一段对话内仍只发本轮增量 → 既保留提速（实测 4.9s → 2.5~3.1s），又让每段对话在 App 里可见。
+// SESSION_BIND=0 可完全关闭（每轮新建会话）。
+const SESSION_BIND = ['1', 'true', 'on', 'yes'].includes(String(process.env.SESSION_BIND ?? '1').toLowerCase());
 const SESSION_DELTA = !['0','false','off','no'].includes(String(process.env.SESSION_DELTA ?? '1').toLowerCase());
-let boundSessionId = '';
+// 对话指纹 → 上游 sessionId；持久化到 config.json 的 sessions 字段，重启仍可续用
+const SESSION_MAP_MAX = Math.max(1, Number(process.env.SESSION_MAP_MAX || 50));
+const sessionMap = new Map(Object.entries(CFG.sessions || {}));
 const ARCHIVE_THRESHOLD = Math.max(4000, Number(process.env.SESSION_ARCHIVE_THRESHOLD || 24000));
 const ARCHIVE_KEEP = Math.max(2000, Number(process.env.SESSION_ARCHIVE_KEEP || 24000));
 const ARCHIVE_MAX = Math.max(20000, Number(process.env.SESSION_ARCHIVE_MAX || 240000));
@@ -1976,17 +2000,41 @@ async function archiveOlderHistory(messages) {
   }
 }
 
-/** 绑定会话还没建立时，从历史列表里认领最新那个并持久化（只会在首轮发生一次）。 */
-async function adoptBoundSession() {
+/**
+ * 这段对话的指纹：取「第一条用户消息」的 sha256 前 16 位。
+ *
+ * 为什么用首条消息：客户端（DSH/ChatBox/Kelivo）每轮都会把完整历史重发一遍，
+ * 所以同一段对话里首条用户消息永远不变 → 指纹稳定；换一段对话首条消息就变了 → 自动新建上游会话。
+ * 代价是「两段对话首条消息完全相同」会被当成同一段（罕见，可接受）。
+ */
+function conversationKey(messages) {
+  try {
+    const first = (messages || []).find((m) => m && m.role === 'user');
+    const text = first ? contentToText(first.content) : '';
+    if (!text) return '';
+    return crypto.createHash('sha256').update(text).digest('hex').slice(0, 16);
+  } catch { return ''; }
+}
+
+/** 记下「这段对话 ↔ 这个上游会话」的绑定并持久化（超出上限时淘汰最早的）。 */
+function noteBoundSession(ckey, sid) {
+  if (!SESSION_BIND || !ckey || !sid) return;
+  const id = String(sid);
+  if (sessionMap.get(ckey) === id) return;
+  sessionMap.set(ckey, id);
+  while (sessionMap.size > SESSION_MAP_MAX) sessionMap.delete(sessionMap.keys().next().value);
+  try { persistConfig({ sessions: Object.fromEntries(sessionMap) }); } catch {}
+  console.log(`[session] 对话 ${ckey.slice(0, 8)}… ↔ 上游会话 ${id}（本段对话后续请求走增量）`);
+}
+
+/** 兜底：SSE 帧里没拿到 sessionId 时，从历史列表认领最新那个并绑定到这段对话。 */
+async function adoptBoundSession(ckey) {
   try {
     const r = await aiHistory('/v2/list', { userId: CFG.userId, sourceChannel: CFG.sourceChannel, pageNum: 1, pageSize: 1 });
     const list = (r.json && r.json.data && r.json.data.list) || [];
     const sid = list[0] && list[0].sessionId;
     if (!sid) return;
-    boundSessionId = String(sid);
-    CFG.sessionId = boundSessionId;
-    persistConfig({ sessionId: boundSessionId });
-    console.log(`[session] 已绑定会话 ${boundSessionId}（后续请求默认续用它；SESSION_BIND=0 可关闭）`);
+    noteBoundSession(ckey, sid);
   } catch (e) { console.warn('[session] 认领会话失败（不影响本轮）:', e.message); }
 }
 
@@ -2217,6 +2265,21 @@ function isOverLimit(o) {
   return bits.length ? OVER_LIMIT_RE.test(bits.join(' ')) : false;
 }
 
+// ---------- 单条输入字符上限（修复 #4）----------
+/**
+ * 上游对「整段提示词」有字符硬限。实测（deepseek-v4.1-flash，无工具）：
+ *   29,562 字符 → 正常回答；29,600 字符 → success:false（旧版被伪装成 200 + finish_reason:stop）。
+ * 带工具时上限进一步下降：1 个工具 ≈ 28,750；5 个工具 ≈ 27,575，
+ * 拟合式：上限 ≈ 29,580 − 525 − 290 × (工具数 − 1)。
+ *
+ * 这里在**请求入口**按「本轮用户消息长度」预检，超限直接 413 并给出可执行建议，
+ * 不再把注定失败的请求送上上游（那要白等 1–5 秒，还只能拿回一个错误）。
+ * 阈值取「无工具时的绝对上限」29500，所以**不会误杀**本来能成功的请求：
+ * 带工具时真实上限更低，那部分仍交给上游判定（现在会正确返回 502 而不是假 200）。
+ * MAX_INPUT_CHARS=0 关闭预检。
+ */
+const MAX_INPUT_CHARS = Math.max(0, Number(process.env.MAX_INPUT_CHARS ?? 29500));
+
 const safeJson = (s) => {
   try { return JSON.parse(s); } catch { return null; }
 };
@@ -2354,7 +2417,7 @@ function estimateTokens(text) {
   return Math.max(1, Math.ceil(n));
 }
 
-async function openUpstream({ build, model, thinking, webSearch, imageFileIds, documents, budget, tries, clientSignal, ensureModel, needsModelLock, sessionId }) {
+async function openUpstream({ build, model, thinking, imageFileIds, documents, budget, tries, clientSignal, ensureModel, needsModelLock, sessionId }) {
   let b = Math.max(MIN_BUDGET, Number(budget) || MIN_BUDGET);
   const hadAttachments = !!((imageFileIds && imageFileIds.length) || (documents && documents.length));
   let defuse = null;          // 卡片重试①：改写文本（句尾补「本轮没有附件」+ 截图→屏幕截图）
@@ -2376,7 +2439,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
       }
       tries.left--; tries.used++;
     }
-    const send = () => callUpstream({ prompt, systemPrompt: sink.systemPrompt || '', model, thinking, webSearch, imageFileIds, documents, forceLlm, signal: clientSignal, sessionId });
+    const send = () => callUpstream({ prompt, systemPrompt: sink.systemPrompt || '', model, thinking, imageFileIds, documents, forceLlm, signal: clientSignal, sessionId });
     // 首个尝试：只有**确实需要切换模型/思考**时才加锁并串行。
     // 早先对所有首个尝试都加锁，锁会一直持有到上游返回首字节（几百毫秒到数秒），
     // 并发时把后来的请求排住（实测 3 并发有 2 个等满 4s 超时才放行）。
@@ -2445,7 +2508,17 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
           decided = true;
           break;
         }
-        if (o && o.success === false) { decided = true; break; }   // 其它错误：原样透传
+        if (o && o.success === false) {
+          // 【修复 #3】上游业务错误（非超长）：此刻**还没往客户端写过任何字节**，
+          // 直接按错误返回即可，绝不能让它继续流进 5124/5625 的汇总逻辑——
+          // 那会把错误文本拼进正文，客户端拿到的是 200 + "[上游错误]…" + finish_reason:stop。
+          const em = o.message || o.msg || o.error?.message || o.errMsg
+            || o.data?.flowResult?.errorMsg || o.data?.flowResult?.errorMessage
+            || '上游返回失败（success:false）';
+          try { await rd.cancel(); } catch {}
+          console.warn('[upstream] 预读阶段命中 success:false →', String(em).slice(0, 120));
+          return { ok: false, status: 502, msg: String(em).slice(0, 300), code: 'upstream_error' };
+        }
         // 意图卡片：正文/思考都为空，只有技能推荐。此时还没写客户端一个字节，可以重试。
         if (o && isIntentCard(o)) { verdict = 'card'; decided = true; break; }
         // 空回答（finishReason=stop 但没有任何内容）：上游偶发，同样在这里拦下重试，
@@ -2539,10 +2612,10 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
  * prompt 可以是字符串，也可以是 (budget) => string 的构造函数——
  * 只有后者才能在撞上「超长」时用更小的预算重建提示词重试。
  */
-async function upstreamText(prompt, { model, thinking, webSearch, budget, tries } = {}) {
+async function upstreamText(prompt, { model, thinking, budget, tries } = {}) {
   const build = typeof prompt === 'function' ? prompt : () => prompt;
   const up = await openUpstream({
-    build, model, thinking, webSearch, tries,
+    build, model, thinking, tries,
     budget: Number(budget) || Number(process.env.SAFE_CHARS || 30000),
   });
   if (!up.ok) {
@@ -2673,10 +2746,10 @@ function truncateToolResult(text, limit) {
  *     （实测凭空编出与用户无关的"小艺输入法"回答，会话标题也变怪）。
  *     而且真实可用上下文只有 8k~12k 字符，48 个工具的描述本身就要吃掉一大截。
  *
- *  所以默认改回 **cloud**：只给云盘业务真正用得到的工具。
- *    cloud  （默认）内置 7 个 + 调用方同名的工具
- *    all     全量透传（调试/需要团队协作时显式开启）
- *    builtin 只给内置（最保守）
+ *  所以默认取 **client**：调用方传什么就给什么。
+ *    client （默认）只给客户端声明的工具
+ *    cloud  与内置同名的客户端工具 + 客户端未声明的内置工具（保守）
+ *    all    客户端全部工具 + 内置工具（调试/需要团队协作时显式开启）
  */
 const TOOLS_MODE = (process.env.TOOLS_MODE || 'client').toLowerCase();
 const BUILD_SYSTEM_TOOLS_ONLY = TOOLS_MODE !== 'all';
@@ -2704,28 +2777,6 @@ function compactTool(t, maxDesc = 160) {
 }
 
 const BUILTIN_TOOLS = [
-  {
-    type: 'function',
-    function: {
-      name: 'open_app',
-      description: '打开手机上的应用',
-      parameters: {
-        type: 'object',
-        properties: {
-          name: { type: 'string', description: '应用名称，如 微信、抖音、中国移动云盘' },
-        },
-        required: ['name'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'list_apps',
-      description: '列出手机上已安装的应用',
-      parameters: { type: 'object', properties: {} },
-    },
-  },
   {
     type: 'function',
     function: {
@@ -2825,76 +2876,7 @@ const BUILTIN_TOOLS = [
       },
     },
   },
-  {
-    // 【2026-11-15 新增】上游自带联网搜索能力，但只有在请求体里
-    // enableForceNetworkSearch=true 时才会真的去搜（实测：关着时模型答
-    // "我无法直接查询实时信息"，开着时能给出带 [1][2] 引用的真实结果）。
-    // 而 DSH 从不传 web_search 字段，所以正常对话里搜索一直是关的。
-    // 与其去猜"哪句话需要联网"，不如给模型一个显式工具：它自己判断要不要搜。
-    type: 'function',
-    function: {
-      name: 'web_search',
-      description: '联网搜索实时信息（新闻、天气、股价、赛事、最新版本号、你不确定的事实等）。返回带引用的搜索结果',
-      parameters: {
-        type: 'object',
-        properties: {
-          query: { type: 'string', description: '搜索关键词或问题，越具体越好' },
-        },
-        required: ['query'],
-      },
-    },
-  },
 ];
-
-const BRIDGE = 'http://127.0.0.1:3091';
-
-async function bridgeGet(path, params = {}) {
-  const u = new URL(BRIDGE + path);
-  for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
-  const headers = {};
-  try {
-    const raw = fs.readFileSync('/root/.dsh/.bridge_headers', 'utf8');
-    for (const line of raw.split('\n')) {
-      const i = line.indexOf(':');
-      if (i > 0) headers[line.slice(0, i).trim()] = line.slice(i + 1).trim();
-    }
-  } catch {}
-  const r = await fetch(u, { headers });
-  return await r.text();
-}
-
-/** 通过 dumpsys 查前台包名（走 adb-shell）
- *  设备策略禁止管道，只能整段取；dumpsys window 约 71KB、耗时 1~1.5s，
- *  所以调用方必须限制轮询次数，不要每几百毫秒就调一次。 */
-async function foregroundViaShell() {
-  try {
-    const { execFile } = await import('node:child_process');
-    const out = await new Promise((resolve) => {
-      execFile(
-        '/root/dsh-bin/adb-shell',
-        ['dumpsys window'],
-        { timeout: 5000, maxBuffer: 4 * 1024 * 1024 },
-        (err, stdout) => resolve(err ? '' : String(stdout)),
-      );
-    });
-    return pkgFromDumpsys(out);
-  } catch {
-    return '';
-  }
-}
-
-/** 从 dumpsys 文本里提取前台包名 */
-function pkgFromDumpsys(out) {
-  const s = String(out || '');
-  // 优先 mCurrentFocus，其次 mFocusedApp / topResumedActivity
-  const mf = s.match(/mCurrentFocus=Window\{[^}]*?\s([a-zA-Z0-9_.]+)\//);
-  if (mf) return mf[1];
-  const ma = s.match(/mFocusedApp=[^\n]*?\s([a-zA-Z0-9_.]+)\//);
-  if (ma) return ma[1];
-  const mt = s.match(/topResumedActivity[^\n]*?\s([a-zA-Z0-9_.]+)\//);
-  if (mt) return mt[1];
-  return '';
-}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -2902,10 +2884,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * 工具结果回灌给模型时用的提示词（四处调用点共用，避免各写一份后不一致）。
  *
  * 为什么要写这么细（都是实测踩出来的）：
- * ① **禁止编造成功**。实测：拼多多未安装、open_app 明确返回「未找到」，
+ * ① **禁止编造成功**。实测：工具明确返回「未找到」，
  *    模型却回答「已为您打开拼多多（com.xunmeng.pinduoduo）」。这比说"没找到"糟得多，
  *    用户会以为真开了。所以必须点名"未找到/失败"这类结果不许说成成功。
- * ② **禁止转述内部措辞**。实测用户收到「可先调用 list_apps 查看已安装包名」——
+ * ② **禁止转述内部措辞**。实测用户收到「可先调用 xxx 查看」——
  *    那是写给模型看的内部指令。（已在工具返回侧改措辞，这里再加一道。）
  * ③ **禁止原样粘贴工具输出**（如整份 349 个包名列表）。
  * ④ 给**反例**而不只是讲道理：实测反例把遵从率从 65% 提到 100%。
@@ -2919,7 +2901,7 @@ ${resultText}
 
 必须遵守：
 1. 结果里若出现「未找到」「失败」「错误」「不可用」等字样，**必须如实告诉用户没做到**，绝不能说成"已打开/已完成/已成功"。反例：结果是「未找到名为「拼多多」的已安装应用」，错误回答是「已为您打开拼多多」，正确回答是「手机上没装拼多多，建议在应用商店安装」。
-2. 不要把「请调用 xxx」「可先调用 xxx 查看」这类**面向你的内部指令**写进回答，用户看不懂也不需要。反例：错误回答「可先调用 list_apps 查看已安装包名」，正确回答「我没在手机上找到这个应用」。
+2. 不要把「请调用 xxx」「可先调用 xxx 查看」这类**面向你的内部指令**写进回答，用户看不懂也不需要。反例：错误回答「可先调用 xxx 查看可用项」，正确回答「我没找到对应的内容」。
 3. 不要原样粘贴整段工具输出（尤其是长列表/日志），只挑用户关心的结论。
 5. **涉及数量时必须用命令统计，不要目测列表**。实测：让你数"手机装了多少个应用"，
    你四次回答分别是 297/265/218/276，而真实是 349 —— 全部错误且每次不同。
@@ -3004,205 +2986,6 @@ async function execShell(command, { timeoutMs, workdir } = {}) {
   } catch (e) {
     return `执行失败：${e.message}\n[exit ?]`;
   }
-}
-
-// ---------- 应用中文名 / 启动 Activity 索引 ----------
-//
-// 【为什么需要】Termux 拿不到应用名（pm dump/dumpsys 都被 missing android.permission.DUMP 挡住），
-// 早前靠硬编码别名表，必然漏项（漏了「中国移动云盘」全称）。
-// 现在改走 app-label.mjs：pm -f 拿 APK 路径 → 解析 AndroidManifest + resources.arsc 取中文名，
-// 并从 manifest 里带 category.LAUNCHER 的 activity 取启动组件。
-//
-// 【为什么要索引】实测解析全部 350 个 APK 要 41 秒，每次请求现解不可接受。
-// 启动时后台建好落盘，之后秒载。
-const APP_INDEX_FILE = path.join(__dirname, 'app-labels.json');
-let appLabelIndex = null;      // Map<pkg, label>
-let appActivityIndex = null;   // Map<pkg, launcherActivity>
-let appIndexBuilding = false;
-
-function loadAppIndex() {
-  try {
-    if (!fs.existsSync(APP_INDEX_FILE)) return null;
-    const j = JSON.parse(fs.readFileSync(APP_INDEX_FILE, 'utf8'));
-    if (!j || typeof j !== 'object') return null;
-    const m = new Map(Object.entries(j.labels || {}));
-    appActivityIndex = new Map(Object.entries(j.activities || {}));
-    console.log('[app-index] 已载入', m.size, '个应用中文名、', appActivityIndex.size, '个启动 Activity');
-    return m;
-  } catch { return null; }
-}
-
-async function buildAppIndex() {
-  if (appIndexBuilding) return;
-  appIndexBuilding = true;
-  try {
-    // 容错：app-label.mjs 可能缺某个导出（历史版本就没有 launcherActivityFromApk），
-    // 按名字解构一个不存在的导出会在 ESM 下直接抛错，把整条 open_app 链路带崩。
-    const appLabelMod = await import('./app-label.mjs').catch(() => ({}));
-    const appLabelFromApk = appLabelMod.appLabelFromApk || null;
-    const launcherActivityFromApk = appLabelMod.launcherActivityFromApk || null;
-    const rows = await listAppsLocal();
-    if (!rows || !rows.length) return;
-    const labels = {};
-    const activities = {};
-    let n = 0;
-    let i = 0;
-    for (const r of rows) {
-      i++;
-      if (!r.apk) continue;
-      try {
-        const lb = appLabelFromApk(r.apk);
-        if (lb && lb !== r.pkg) { labels[r.pkg] = lb; n++; }
-      } catch { /* 单个失败不影响整体 */ }
-      try {
-        const act = launcherActivityFromApk(r.apk);
-        if (act) activities[r.pkg] = act;
-      } catch { /* 同上 */ }
-      // 每 20 个让出一次事件循环，避免把请求处理饿死
-      if (i % 20 === 0) await new Promise((res) => setImmediate(res));
-    }
-    fs.writeFileSync(APP_INDEX_FILE, JSON.stringify({ builtAt: Date.now(), labels, activities }, null, 0));
-    appLabelIndex = new Map(Object.entries(labels));
-    appActivityIndex = new Map(Object.entries(activities));
-    console.log('[app-index] 建立完成：', appLabelIndex.size, '个应用有中文名、', appActivityIndex.size, '个启动 Activity');
-  } catch (e) {
-    console.warn('[app-index] 建立失败:', e.message);
-  } finally {
-    appIndexBuilding = false;
-  }
-}
-
-/** 用本地 `pm list packages -f` 列出已安装应用（含 APK 绝对路径）。 */
-async function listAppsLocal() {
-  try {
-    const { execFile } = await import('node:child_process');
-    const out = await new Promise((resolve) => {
-      execFile('pm', ['list', 'packages', '-f'], { timeout: 15000, maxBuffer: 16 * 1024 * 1024 },
-        (err, stdout) => resolve(err ? '' : String(stdout)));
-    });
-    if (!out.trim()) return null;
-    const rows = [];
-    for (const line of out.split('\n')) {
-      const t = line.trim();
-      if (!t.startsWith('package:')) continue;
-      // 格式：package:/data/app/xxx/base.apk=com.foo.bar
-      const body = t.slice('package:'.length);
-      const eq = body.lastIndexOf('=');
-      if (eq <= 0) { rows.push({ pkg: body, apk: '', label: body }); continue; }
-      rows.push({ pkg: body.slice(eq + 1).trim(), apk: body.slice(0, eq).trim(), label: '' });
-    }
-    if (!rows.length) return null;
-    return rows;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * 找中文名匹配的应用。优先查索引；索引不可用时退化为懒解析（只看前 60 个）。
- */
-async function findAppByLabel(rows, query) {
-  const ql = String(query || '').toLowerCase().trim();
-  if (!ql) return null;
-  // ① 索引可用：直接按中文名找
-  if (appLabelIndex && appLabelIndex.size) {
-    for (const r of rows) {
-      const lb = appLabelIndex.get(r.pkg);
-      if (!lb) continue;
-      r.label = lb;
-      if (lb.toLowerCase() === ql) return r;
-    }
-    let pref = null;
-    let incl = null;
-    for (const r of rows) {
-      const lb = appLabelIndex.get(r.pkg);
-      if (!lb) continue;
-      const ll = lb.toLowerCase();
-      if (!pref && ll.startsWith(ql)) pref = r;
-      if (!incl && ll.includes(ql)) incl = r;
-    }
-    return pref || incl;
-  }
-  // ② 索引还没建好：懒解析前 60 个，命中即返回
-  const labelMod = await import('./app-label.mjs').catch(() => ({}));
-  const appLabelCached = labelMod.appLabelCached || (() => null);
-  let pref = null;
-  let incl = null;
-  for (let i = 0; i < rows.length && i < 60; i++) {
-    const r = rows[i];
-    if (!r.apk) continue;
-    let lb = null;
-    try { lb = appLabelCached(r.pkg, r.apk); } catch { lb = null; }
-    r.label = lb || r.pkg;
-    const ll = String(r.label || '').toLowerCase();
-    if (!ll || ll === r.pkg.toLowerCase()) continue;
-    if (ll === ql) return r;
-    if (!pref && ll.startsWith(ql)) pref = r;
-    if (!incl && ll.includes(ql)) incl = r;
-  }
-  return pref || incl;
-}
-
-/** 用本地 `am start` 启动应用（不依赖容器桥接 3091）。
- *
- *  【成功判定】am 输出可能**同时**含 Starting 和 Error：
- *    Starting: Intent { ... pkg=com.tencent.mm }
- *    Error: Activity not started, unable to resolve Intent { ... }
- *  原来只检查 Starting: Intent 就把失败当成功，导致日志全绿但用户"总打不开"。
- *  正确判定：有 Starting **且** 不含任何失败标志。
- *
- *  【为什么必须 -n】实测 `-p <pkg>` 在 Termux 上必然失败（缺 QUERY_ALL_PACKAGES，
- *  无法按包名解析 Activity）。`-n <pkg>/<activity>` 显式指定组件才可靠。
- */
-async function launchAppLocal(pkg) {
-  const { execFile } = await import('node:child_process');
-  const run = (bin, argv) => new Promise((resolve) => {
-    execFile(bin, argv, { timeout: 15000, maxBuffer: 1024 * 1024 },
-      (err, stdout, stderr) => resolve({ err, stdout: String(stdout || ''), stderr: String(stderr || '') }));
-  });
-
-  const okOf = (r) => {
-    const out = r.stdout + r.stderr;
-    if (!/Starting:\s*Intent/.test(r.stdout)) return false;
-    if (/Error:\s*Activity not started/i.test(out)) return false;
-    if (/does not exist/i.test(out)) return false;
-    if (/unable to resolve Intent/i.test(out)) return false;
-    if (/Error type \d+/i.test(out)) return false;
-    return true;
-  };
-
-  // ① 首选 -n：索引里有就直接用（毫秒级）；没有才现解 APK。
-  //    注意：**不要因为索引没有就退回 -p**，-p 在 Termux 上必然失败。
-  let act = appActivityIndex ? appActivityIndex.get(pkg) : null;
-  if (!act) {
-    try {
-      const actMod = await import('./app-label.mjs').catch(() => ({}));
-      const launcherActivityFromApk = actMod.launcherActivityFromApk || null;
-      const rows = await listAppsLocal();
-      const row = (rows || []).find((r) => r.pkg === pkg);
-      if (row && row.apk) act = launcherActivityFromApk(row.apk);
-    } catch { act = null; }
-  }
-
-  if (act) {
-    const full = act.startsWith('.') ? pkg + act : act;
-    const r = await run('am', ['start', '-n', pkg + '/' + full]);
-    if (okOf(r)) return { ok: true, how: 'am -n', raw: r.stdout.trim().split('\n')[0] };
-  }
-
-  // ② 退回 -p（少数系统应用可用；失败会被 okOf 正确判为失败）
-  const a2 = await run('am', ['start', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-p', pkg]);
-  if (okOf(a2)) return { ok: true, how: 'am -p', raw: a2.stdout.trim().split('\n')[0] };
-
-  // ③ 最后试 monkey（多数 Termux 环境没有此命令，失败无妨）
-  const m = await run('monkey', ['-p', pkg, '-c', 'android.intent.category.LAUNCHER', '1']);
-  if (/Events injected:\s*1/.test(m.stdout)) return { ok: true, how: 'monkey', raw: m.stdout.trim() };
-
-  return {
-    ok: false,
-    how: '',
-    raw: (a2.stdout + a2.stderr + m.stdout + m.stderr).replace(/\s+/g, ' ').slice(0, 300),
-  };
 }
 
 // ---------- 读本地 mod jar 的真实 API ----------
@@ -3324,7 +3107,7 @@ async function inspectJar(mod, className) {
 }
 
 // ── 内部工具可见提示 ──
-// 内置工具由代理自己执行（web_search 尤其慢，实测 5.8~9.5 秒），这段时间客户端一个字都收不到，
+// 内置工具由代理自己执行时客户端一个字都收不到（实测慢工具 5.8~9.5 秒），
 // 用户会以为卡死；执行完又"突然蹦出一大堆字"（实测反馈）。所以在执行前先发一行可见状态。
 // 用户明确要求：这条提示里要带 "search" 字样，一眼能看出是在联网搜索。
 // TOOL_NOTICE=off 可整体关掉。
@@ -3333,154 +3116,10 @@ function toolNoticeText(name, rawArgs) {
   if (!TOOL_NOTICE) return '';
   let a = {};
   try { a = typeof rawArgs === 'string' ? JSON.parse(rawArgs || '{}') : (rawArgs || {}); } catch {}
-  if (name === 'web_search') {
-    const q = String(a.query || a.q || '').trim();
-    return `\n\n🔍 web_search · 正在使用云盘 AI 联网搜索${q ? `「${q}」` : ''}…\n\n`;
-  }
   return `\n\n⚙ ${name} 执行中…\n\n`;
 }
 
 async function runBuiltinTool(name, args) {
-  if (name === 'list_apps') {
-    // 优先本地 pm（桥接 3091 在 Termux 返回 [UNAUTHORIZED]，只在本地失败时兜底）
-    const local = await listAppsLocal();
-    if (local && local.length) {
-      // 索引可用就直接查表（毫秒级）；否则退回包名，不在这里现解 APK
-      if (appLabelIndex && appLabelIndex.size) {
-        for (const r of local) r.label = appLabelIndex.get(r.pkg) || r.pkg;
-      } else {
-        for (const r of local) r.label = r.pkg;
-      }
-      // 有中文名的排前面——用户问"装了什么"时，认得的应用才是答案。
-      // 原来按字符串排序 + 截断，导致「微信」被截掉，模型据此回答"未安装微信"。
-      const withLabel = [];
-      const withoutLabel = [];
-      for (const x of local) {
-        if (x.label && x.label !== x.pkg) withLabel.push(x.label + '  ' + x.pkg);
-        else withoutLabel.push(x.pkg);
-      }
-      withLabel.sort();
-      withoutLabel.sort();
-      const head = withLabel.join('\n');
-      const room = Math.max(0, 12000 - head.length);
-      const tail = withoutLabel.join('\n').slice(0, room);
-      const body = (head + (tail ? '\n' + tail : '')).slice(0, 12000);
-      // 【必须标注截断】原来直接 slice(0,12000) 返回，中文名占满预算时
-      // 无中文名的包会被**静默丢弃**，模型以为拿到了完整列表，于是"数应用个数"时凭空编造
-      //（实测同一问题四次回答 297/265/218/276，真实 349）。
-      // 明确告诉它总数与已显示数，它才知道该说"约"还是该调用 bash 精确计数。
-      const total = withLabel.length + withoutLabel.length;
-      const shown = body.split('\n').filter(Boolean).length;
-      if (shown < total) {
-        return body + `\n\n... [列表已截断：共 ${total} 个应用，以上只显示 ${shown} 个] ...\n`
-          + `如果需要精确统计数量，请用 bash 执行 \`pm list packages | wc -l\`，不要目测这个列表。`;
-      }
-      return body;
-    }
-    const out = await bridgeGet('/app/apps');
-    try {
-      const j = JSON.parse(out);
-      const lines = String(j.result || '').split('\n').filter((l) => l.includes('\t'));
-      if (lines.length) return lines.map((l) => l.split('\t')[0] + ' ' + (l.split('\t')[1] || '')).join('\n').slice(0, 4000);
-      return '无法获取应用列表：本地 pm 命令不可用，桥接服务返回 ' + String(out).slice(0, 120);
-    } catch {
-      return '无法获取应用列表：' + String(out).slice(0, 200);
-    }
-  }
-
-  if (name === 'open_app') {
-    const q = String(args?.name || '').trim();
-    dlog('open_app 收到参数:', JSON.stringify(args), '→ 查询词:', q);
-    if (!q) return '错误：缺少应用名称';
-
-    const local = await listAppsLocal();
-    let pkg = '';
-    let matched = '';
-    if (local && local.length) {
-      const ql = q.toLowerCase();
-      // ① 先按包名匹配（用户可能直接给包名）
-      const pick =
-        local.find((r) => r.pkg.toLowerCase() === ql) ||
-        local.find((r) => r.pkg.toLowerCase().endsWith('.' + ql)) ||
-        local.find((r) => r.pkg.toLowerCase().includes(ql));
-      if (pick) { pkg = pick.pkg; matched = pick.pkg; }
-      // ② 再按**真实中文名**匹配（从 APK 的 resources.arsc 解析出来的）
-      if (!pkg) {
-        const hit = await findAppByLabel(local, q);
-        if (hit) { pkg = hit.pkg; matched = hit.label; }
-      }
-      // ③ 兜底：别名表。只保留「用户说的名字 ≠ 应用显示名」的情形
-      if (!pkg) {
-        const ALIAS = [
-          [/^(设置|系统设置)$/, 'com.android.settings'],
-          [/^(相机|拍照)$/, 'com.android.camera'],
-          [/^(时钟|闹钟)$/, 'com.android.deskclock'],
-          [/^(计算器)$/, 'com.android.calculator'],
-          [/^(文件|文件管理)$/, 'com.android.documentsui'],
-          [/^(浏览器)$/, 'com.android.browser'],
-          [/^(相册|图库|照片)$/, 'com.android.gallery3d'],
-          [/^(电话|拨号)$/, 'com.android.dialer'],
-          [/^(短信|信息)$/, 'com.android.messaging'],
-          [/^(云盘|移动云盘|中国移动云盘|和彩云)$/, 'com.chinamobile.mcloud'],
-          [/^(飞书)$/, 'com.ss.android.lark'],
-          [/^(腾讯会议)$/, 'com.tencent.wemeet.app'],
-        ];
-        for (const pair of ALIAS) {
-          if (!pair[0].test(q)) continue;
-          const alias = pair[1];
-          const hit = local.find((r) => r.pkg === alias) || local.find((r) => r.pkg.startsWith(alias));
-          if (hit) { pkg = hit.pkg; matched = q; break; }
-        }
-      }
-    }
-    // 用户直接给了包名
-    if (!pkg && /^[a-z][a-z0-9_.]+$/i.test(q)) {
-      const hit = (local || []).find((r) => r.pkg.toLowerCase() === q.toLowerCase());
-      if (hit || !local) { pkg = hit ? hit.pkg : q; matched = pkg; }
-    }
-    // 本地拿不到列表（极少见）才回退桥接
-    if (!pkg) {
-      try {
-        const out = await bridgeGet('/app/apps');
-        const rows = [];
-        for (const line of String(JSON.parse(out).result || '').split('\n')) {
-          const parts = line.split('\t');
-          if (parts.length < 2 || !parts[0]) continue;
-          rows.push({ pkg: parts[0].trim(), label: (parts[1] || '').replace(/\s*uid=\d+\s*$/, '').trim() });
-        }
-        const ql = q.toLowerCase();
-        const pick =
-          rows.find((r) => r.pkg.toLowerCase() === ql) ||
-          rows.find((r) => r.label.toLowerCase() === ql) ||
-          rows.find((r) => r.label.toLowerCase().includes(ql));
-        if (pick) { pkg = pick.pkg; matched = pick.label; }
-      } catch {}
-    }
-
-    // 【注意措辞】这条结果是给**模型**看的，但模型经常原样转述给用户
-    // （实测用户收到「未找到应用「拼多多」，可先调用 list_apps 查看已安装包名」，
-    //  里面那句"可先调用 list_apps"是内部指令，对用户毫无意义）。
-    // 所以这里只陈述事实，不写任何面向模型的行动建议。
-    if (!pkg) return '未找到名为「' + q + '」的已安装应用。';
-
-    const label = matched || pkg;
-
-    const localLaunch = await launchAppLocal(pkg);
-    if (localLaunch.ok) {
-      return '已启动 ' + label + '（' + pkg + '，方式 ' + localLaunch.how + '）';
-    }
-
-    // 兜底：容器桥接
-    try {
-      const r = await bridgeGet('/app/launch', { pkg });
-      if (r && !/UNAUTHORIZED/.test(r)) return '已发送启动请求 ' + label + '（' + pkg + '）\n' + String(r).slice(0, 200);
-    } catch {}
-
-    return '启动 ' + label + '（' + pkg + '）失败。\n'
-      + '本地 am start 与 monkey 都未生效，容器桥接 3091 也不可用（凭据在容器内，Termux 取不到）。\n'
-      + '原始输出：' + (localLaunch.raw || '（空）');
-  }
-
   // ---- 文件与命令工具（代理直接执行，不依赖调用方传 tools） ----
   if (name === 'read_file') {
     const p2 = String(args?.path || '').trim();
@@ -3541,36 +3180,6 @@ async function runBuiltinTool(name, args) {
     }
   }
 
-  if (name === 'web_search') {
-    const q = String(args?.query || args?.q || (Array.isArray(args?.queries) ? args.queries.join('；') : '')).trim();
-    if (!q) return '错误：缺少 query';
-    // 单独发起一次「带联网搜索」的上游请求，把结果当工具结果返回。
-    // 这样主对话不需要开搜索（省得每轮都被搜索拖慢），只在需要时按需搜。
-    //
-    // 【句式很关键，2026-11-20 实测】用"请联网搜索并简明回答…"时上游会走轻量应答，
-    // 只回 98 字且几乎不带引用；改成"请联网搜索：<问题>（保留关键事实、数字与来源）"
-    // 才会给出 400~700 字、带 [n] 来源角标的完整结果（同一问题实测 98 → 671 字）。
-    const searchPrompt = `请联网搜索：${q}（保留关键事实、数字与来源）`;
-    // 偶发 fetch failed（移动网络抖动），重试一次再放弃；每次 5~10 秒。
-    let lastErr = '空结果';
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const ans = await upstreamText(
-          searchPrompt,
-          { model: currentUpstreamModel || CFG.model, thinking: false, webSearch: true, budget: 8000 },
-        );
-        const t = String(ans || '').trim();
-        if (t) return `[联网搜索结果] ${q}\n\n${t}`;
-        lastErr = '空结果';
-      } catch (e) {
-        lastErr = e.message || String(e);
-        console.warn(`[web_search] 第 ${attempt + 1} 次失败：${lastErr}`);
-      }
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 800));
-    }
-    return `搜索失败：${lastErr}。可以换个关键词再试，或先按已有信息回答。`;
-  }
-
   if (name === 'run_cmd') {
     const cmd = String(args?.cmd || '').trim();
     if (!cmd) return '错误：缺少 cmd';
@@ -3627,10 +3236,15 @@ function firstJsonObject(text) {
   const r = firstJsonRange(text);
   return r ? r.value : null;
 }
-function extractToolCalls(text) {
+function extractToolCalls(text, names) {
   const source = String(text ?? '');
   const visible = mcloudParserVisible(source);
   const calls = [];
+  // 【2026-12-05】裸 JSON 只在"名字是本次客户端声明过的工具"时才当调用。
+  // 传 names（Set/数组）即启用白名单；不传（如内部诊断）则只按结构判定。
+  // 流式侧（emitScanned）与收尾侧（resolveToolTurn）必须用同一份白名单，
+  // 否则会出现"正文里被吞掉、实际没人执行"的丢正文事故。
+  const allow = names instanceof Set ? names : Array.isArray(names) ? new Set(names) : null;
   const make = (name, args, start, end, invalid = false, id) => {
     const argumentsText = typeof args === 'string' ? args : JSON.stringify(args);
     try {
@@ -3757,6 +3371,39 @@ function extractToolCalls(text) {
       if (call) calls.push(call);
     }
   }
+  // 【2026-12-05】无标签、且**前面还带着正文**的裸 JSON（stress/probe-leak 用例 A）。
+  // 上面那段 naked 只认"整段就是一个对象"；模型实际写成
+  //   我将执行命令。\n\n$${"name":"pwsh","arguments":{…}}$$
+  // 时整段解析不出调用 —— 正文泄漏、调用整批丢失。
+  // 这里在**非代码**区域（visible 里代码已被空格遮住，偏移不变）里扫顶层对象：
+  // 结构必须像调用（有 name 字符串 + arguments/parameters），参数还得是合法 JSON 对象
+  // （fromJson 的 invalid 判定），名字在 allow 里才采纳。
+  // 任一条件不满足就**不**当调用，留给正文显示 —— 解释协议、示例里的 JSON 不能被吞。
+  for (let pos = visible.indexOf('{'); pos >= 0; pos = visible.indexOf('{', pos + 1)) {
+    if (calls.some(c => pos >= c.start && pos < c.end)) continue;
+    // 定位用 visible（跳过代码块），取值用 source（代码遮蔽会改坏字符串内容）
+    const obj = firstJsonRange(source.slice(pos));
+    if (!obj) continue;
+    const call = fromJson(obj.raw, pos + obj.start, pos + obj.end, true);
+    // 整个对象都不像调用就跳过它：继续往里扫会把
+    // {"config":{"name":"pwsh","arguments":{…}}} 这种嵌套对象误判成调用。
+    // 流式侧 emitScanned 也是整段跳过的，两边口径必须一致。
+    if (!call || call.invalid) { pos = pos + obj.end - 1; continue; }
+    if (allow && !allow.has(call.name)) continue;
+    // 包裹符（$$ 数学块 / () / 【】）也算调用范围：模型常这么包，
+    // 只吞 JSON 会让正文里剩下孤零零的 "$$$$" 或 "()"。
+    // 允许包裹符与对象之间有空白（模型会写成 "(\n{…}\n)"），口径与流式侧 emitScanned 一致。
+    let a = call.start, b = call.end;
+    const lead = /(\$\$|\(|【)\s*$/.exec(source.slice(Math.max(0, a - 6), a));
+    if (lead) {
+      const close = lead[1] === '$$' ? '$$' : lead[1] === '(' ? ')' : '】';
+      const tail = new RegExp('^\\s{0,2}' + close.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).exec(source.slice(b, b + 6));
+      a -= lead[0].length;
+      if (tail) b += tail[0].length;
+    }
+    calls.push({ ...call, start: a, end: b });
+    pos = b - 1;
+  }
   return calls.sort((a, b) => a.start - b.start);
 }
 function extractToolCall(text) { return extractToolCalls(text)[0] || null; }
@@ -3792,10 +3439,12 @@ function cutToolNoise(text) {
   return src.slice(0, cut).trim();
 }
 
-function stripToolCall(text) {
+function stripToolCall(text, names) {
   const source = String(text ?? '');
   const visible = mcloudParserVisible(source);
-  const ranges = extractToolCalls(source).map(c => [c.start, c.end]);
+  // names 透传给解析器：裸 JSON 的剥离范围必须和"实际会执行的调用"完全一致，
+  // 否则会把名字未声明的 JSON 从正文里悄悄删掉（丢正文）。
+  const ranges = extractToolCalls(source, names).map(c => [c.start, c.end]);
   // Both real upstream wrapper spellings; never strip tags inside code examples.
   const wrapper = /<\/?[｜|]{0,2}\s*DSML[｜|]{0,2}\s*(?:tool_calls|calls)\s*>/gi;
   for (const m of visible.matchAll(wrapper)) ranges.push([m.index, m.index + m[0].length]);
@@ -3892,7 +3541,7 @@ function sortKeys(v) {
 }
 const REPEAT_CALL_LIMIT = Math.max(1, Number(process.env.REPEAT_CALL_LIMIT || 3));
 
-async function resolveToolTurn(text, { messages, tools, callerToolNames, model, thinking, webSearch, budget, tries, identity = '', notice = () => {} }) {
+async function resolveToolTurn(text, { messages, tools, callerToolNames, model, thinking, budget, tries, identity = '', notice = () => {} }) {
   if (!tools.length) return { text, calls: [] };
   const available = new Set(tools.map(t => (t.function || t).name));
   const convo = [...messages];
@@ -3901,12 +3550,12 @@ async function resolveToolTurn(text, { messages, tools, callerToolNames, model, 
   const max = Math.max(1, Number(process.env.MAX_TOOL_ROUNDS) || 20);
   let repairs = 0;
   for (let round = 0; round <= max; round++) {
-    const calls = extractToolCalls(text);
+    const calls = extractToolCalls(text, available);
     toolTrace('output', {traceId, round, raw:text, parsed:calls});
     if (!calls.length) {
       if (round === 0 && TOOL_INTENT_RETRY && looksLikeIntendedToolUse(text, [...available])) {
         convo.push({ role: 'assistant', content: text }, { role: 'user', content: '请实际输出合法的 <tool_call>，不要仅描述操作计划。' });
-        text = await upstreamText((b, sink) => buildDialogue(convo, tools, { budget: b, sink, identity }), { model, thinking, webSearch, budget, tries });
+        text = await upstreamText((b, sink) => buildDialogue(convo, tools, { budget: b, sink, identity }), { model, thinking, budget, tries });
         continue;
       }
       return { text, calls: [] };
@@ -3930,7 +3579,7 @@ async function resolveToolTurn(text, { messages, tools, callerToolNames, model, 
         try {
           const plain = await upstreamText(
             (b, sink) => buildDialogue(convo, [], { budget: b, sink, identity }),
-            { model, thinking, webSearch, budget, tries },
+            { model, thinking, budget, tries },
           );
           const text = (plain || '').trim();
           if (text) {
@@ -3949,7 +3598,7 @@ async function resolveToolTurn(text, { messages, tools, callerToolNames, model, 
       const internal = calls.filter(c => shouldRunInternally(c.name, callerToolNames));
       // Execute internal calls once, then hand off the entire external subset without a new model turn.
       if (round === max && internal.length) return { text: `工具调用已达单轮上限 ${max} 次，请继续下一轮。`, calls: [] };
-      convo.push({ role: 'assistant', content: stripToolCall(text) || null,
+      convo.push({ role: 'assistant', content: stripToolCall(text, available) || null,
         tool_calls: calls.map(c => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.arguments } })) });
       let internalText = '';
       for (const c of internal) {
@@ -3962,7 +3611,7 @@ async function resolveToolTurn(text, { messages, tools, callerToolNames, model, 
         internalText += `\n【工具结果 name=${c.name}】${result || '（空）'}\n`;
       }
       if (external.length) {
-        return { text: stripToolCall(text) + internalText, calls: external.map(c => {
+        return { text: stripToolCall(text, available) + internalText, calls: external.map(c => {
           // Native client calls are already validated above: no alias or argument translation.
           if (callerToolNames.has(c.name)) return { id: c.id, type: 'function', function: { name: c.name, arguments: c.arguments } };
           const mapped = toCallerCall(c.name, c.arguments, callerToolNames);
@@ -3971,7 +3620,7 @@ async function resolveToolTurn(text, { messages, tools, callerToolNames, model, 
       }
     }
     text = await upstreamText((b, sink) => buildDialogue(convo, tools, { budget: b, sink, identity }),
-      { model, thinking: summaryThinking(thinking), webSearch, budget });
+      { model, thinking: summaryThinking(thinking), budget });
   }
   return { text: '工具调用已达本轮上限。', calls: [] };
 }
@@ -4394,7 +4043,7 @@ document.getElementById('s').onclick=async()=>{
           const sessModel = resolveModel('');
           const sessTries = makeRetryBudget();
           const up = await openUpstream({
-            build: () => content, model: sessModel, thinking: false, webSearch: false,
+            build: () => content, model: sessModel, thinking: false,
             budget: await contextBudget(sessModel), tries: sessTries,
             sessionId: sid, imageFileIds: [], documents: [],
           });
@@ -4621,9 +4270,10 @@ document.getElementById('s').onclick=async()=>{
       const body = await readBody(req);
       let messages = body.messages || (body.prompt ? [{ role: 'user', content: body.prompt }] : []);
       if (!messages.length) return bad(res, 400, 'messages is required');
-      // ---- 会话绑定（默认开启）----
+      // ---- 会话绑定（按对话绑定，见 conversationKey）----
       const explicitSid = String(body.session_id ?? body.sessionId ?? '').trim();
-      const boundSid = SESSION_BIND ? (explicitSid || boundSessionId || CFG.sessionId || '') : explicitSid;
+      const convKey = conversationKey(messages);
+      const boundSid = SESSION_BIND ? (explicitSid || sessionMap.get(convKey) || '') : explicitSid;
       // 历史里出现过附件（图/文档）时不裁剪：追问历史图片、附件归属判定都依赖完整消息列表
       const historyHasAttachments = (() => { try { return collectImages(messages).length > 0; } catch { return true; } })();
       const lastUserRaw = (() => { for (let i = messages.length - 1; i >= 0; i--) if (messages[i]?.role === 'user') return contentToText(messages[i].content); return ''; })();
@@ -4828,14 +4478,16 @@ document.getElementById('s').onclick=async()=>{
       const builtinShadowed = BUILTIN_TOOLS.filter((t) => !names.has(t.function.name));
       const callerForSame = incoming.filter((t) => BUILTIN_TOOLS.some((b) => b.function.name === (t.function || t).name));
       // 【重要】调用方一个工具都没传（生成会话标题、纯文本补全、标题改写）→ **一个工具都不给**。
-      // 这类请求要的是"只输出一行标题"这种纯文本结果，给它 7 个工具只会诱导它去调工具或输出
+      // 这类请求要的是"只输出一行标题"这种纯文本结果，给它一堆工具只会诱导它去调工具或输出
       // <tool_call> 标记，标题因此变得不正常（实测用户反馈"标题不正常"就是这个原因）。
       const callerSentTools = Array.isArray(body.tools) && body.tools.length > 0;
       const tools = !callerSentTools
         ? []
         : TOOLS_MODE === 'cloud'
           ? [...callerForSame, ...builtinShadowed]
-          : [...incoming, ...builtinShadowed.filter(t => TOOLS_MODE === 'all' || PROXY_ONLY_TOOLS.has(t.function.name))];
+          : TOOLS_MODE === 'all'
+            ? [...incoming, ...builtinShadowed]
+            : [...incoming];
       // 预算按"当前模型真实窗口"算，避免写死大值后漂到小窗口模型被上游拒绝。
       // 注意用 let：撞上「超长」降级重试时会拿到更小的预算，后续工具轮次要跟着用它，
       // 否则第一轮降级成功、第二轮又拿原预算原样撞墙。
@@ -4844,6 +4496,26 @@ document.getElementById('s').onclick=async()=>{
       // 机器任务（生成标题/摘要等）：不套云盘人设，也不给工具。
       const machineTask = looksLikeMachineTask(messages, callerSentTools);
       if (machineTask) dlog('machine-task detected → 使用极简系统指令');
+      // 【修复 #4】单条输入字符预检：超限直接 413，别送上去白等一轮再拿回一个错误。
+      // 阈值 29500 = 实测「无工具」时的绝对上限，因此不会误杀本来能成功的请求；
+      // 带工具时真实上限更低（每多一个工具约 −290 字符），那部分仍交上游判定——现在会正确返回 502。
+      if (MAX_INPUT_CHARS && !machineTask) {
+        const turnText = (() => {
+          for (let i = messages.length - 1; i >= 0; i--) {
+            if (messages[i]?.role === 'user') return contentToText(messages[i].content);
+          }
+          return '';
+        })();
+        if (turnText.length > MAX_INPUT_CHARS) {
+          const toolReserve = tools.length ? 525 + 290 * (tools.length - 1) : 0;
+          console.warn(`[input] 本轮 ${turnText.length} 字符 > 上限 ${MAX_INPUT_CHARS}（工具 ${tools.length} 个）→ 413`);
+          return bad(res, 413,
+            `本轮输入 ${turnText.length} 字符，超过单条消息上限 ${MAX_INPUT_CHARS} 字符。`
+            + (tools.length ? `带 ${tools.length} 个工具时实际上限更低（约 ${Math.max(1000, MAX_INPUT_CHARS - toolReserve)} 字符）。` : '')
+            + ' 请拆成多轮，或把长文本作为附件上传（POST /v1/files），附件不占提示词预算。',
+            'invalid_request_error', 'input_too_long');
+        }
+      }
       // 身份覆盖：默认所有对话任务都挂；机器任务（标题）不加。
       // 单请求可用 x-mcloud-identity: off 关闭。
       const identity = machineTask ? '' : identityForRequest({ headers: req.headers, tools: incoming }, model);
@@ -4878,7 +4550,6 @@ document.getElementById('s').onclick=async()=>{
         ? body.reasoning_effort
         : (thinkFlagOff ? 'off' : undefined);
       const thinking = decideThinking(requestedThinking, lastUserText, effectiveEffort);
-      const webSearch = !!(body.web_search ?? body.enable_web_search);
       const id = newId();
       const created = Math.floor(Date.now() / 1000);
 
@@ -5068,9 +4739,8 @@ document.getElementById('s').onclick=async()=>{
       }
       // 归档生效时只保留很短的内联历史（细节都在附件里），避免附件+长提示词把上游压垮
       const inlineBudget = archived ? Math.min(budget, ARCHIVE_INLINE) : budget;
-      if (SESSION_BIND && !boundSessionId) { boundSessionId = CFG.sessionId || ''; }
       const upRes = await openUpstream({
-        build: buildPrompt, model, thinking, webSearch, imageFileIds, documents, budget: inlineBudget, tries, clientSignal,
+        build: buildPrompt, model, thinking, imageFileIds, documents, budget: inlineBudget, tries, clientSignal,
         ensureModel: ensureModelForSend, needsModelLock,
         sessionId: boundSid,
       });
@@ -5078,8 +4748,8 @@ document.getElementById('s').onclick=async()=>{
         if (!stream) return bad(res, upRes.status || 502, upRes.msg, 'upstream_error', upRes.code || null);
         return sseError(res, upRes.msg, model, id, created, upRes.code || 'upstream_error');
       }
-      // 首轮成功：认领刚创建的上游会话并持久化，之后默认续用它
-      if (SESSION_BIND && !boundSessionId) void adoptBoundSession();
+      // 首轮成功：把本轮的上游会话绑定到这段对话（正常由 SSE 帧里的 sessionId 记下，这里是兜底）
+      if (SESSION_BIND && convKey && !sessionMap.has(convKey)) void adoptBoundSession(convKey);
       budget = upRes.budget;   // 降级后的预算要传给后续工具轮次
       dlog('upstream ok, budget', budget, 'pre', (upRes.pre || '').length);
 
@@ -5102,6 +4772,7 @@ document.getElementById('s').onclick=async()=>{
             const r = parseLine(ln);
             if (r.skip) continue;
             if (r.error) err = r.error;
+            if (r.sessionId) noteBoundSession(convKey, r.sessionId);
             if (r.realModel) realModelSeen = r.realModel;   // 仅记录，不覆写 model（DSH 回放校验要求与配置 id 一致）
             if (r.reasoning && thinking) reasoningAll += r.reasoning;
             if (r.text) out += delta(r.text);
@@ -5116,12 +4787,15 @@ document.getElementById('s').onclick=async()=>{
         if (buf) {
           const r = parseLine(buf);
           if (r.error) err = r.error;
+          if (r.sessionId) noteBoundSession(convKey, r.sessionId);
           if (r.realModel) realModelSeen = r.realModel;   // 仅记录，不覆写 model（DSH 回放校验要求与配置 id 一致）
           if (r.reasoning && thinking) reasoningAll += r.reasoning;
           if (r.text) out += delta(r.text);
         }
-        // 上游报错但已有部分内容：把错误接在正文后面，不要静默丢弃
-        if (err) out += `${out ? '\n\n' : ''}[上游错误] ${err}`;
+        // 上游报错但已有部分内容：把错误接在正文后面，不要静默丢弃。
+        // 【修复 #3】但正文为空时**绝不**拼成正文——那正是「200 + [上游错误] + stop」的来源；
+        // 空正文的情况由下面 err && !out 的分支按 502 / 超时 504 返回。
+        if (err && out) out += `\n\n[上游错误] ${err}`;
         if (realModelSeen) dlog('真实模型:', realModelSeen, '→', model);
         if (realModelSeen && realModelSeen !== model) {
           // 只有真漂移了才让下一轮重新核对/切换（避免每轮都白付一次 500ms+ 的往返）
@@ -5131,8 +4805,16 @@ document.getElementById('s').onclick=async()=>{
           console.log('[switch] 真实模型与请求不一致（' + realModelSeen + ' ≠ ' + model + '）→ 已作废缓存，下一轮重切');
         }
         dlog('非流式汇总 out 长度:', out.length, 'err:', err || '(无)');
+        // 【修复 #3】上游报错且一个字都没产出：按错误返回（502 / 超时 504），不再伪装成正常回答。
+        // machineTask 也走这里，顺带修掉「会话标题被写成 [上游错误] …」的问题。
+        if (err && !out) {
+          const timedOut = isTimeoutError({ name: '', message: err });
+          console.warn('[nonstream] 上游报错且无正文 →', timedOut ? 504 : 502, err);
+          return bad(res, timedOut ? 504 : 502, `上游错误：${err}`, 'upstream_error',
+            timedOut ? 'upstream_timeout' : 'upstream_error');
+        }
 
-        const resolved = await resolveToolTurn(out, { messages, tools: machineTask ? [] : tools, callerToolNames, model, thinking, webSearch, budget, tries, identity });
+        const resolved = await resolveToolTurn(out, { messages, tools: machineTask ? [] : tools, callerToolNames, model, thinking, budget, tries, identity });
         // 【失忆循环拦截】非流式路径：同一工具 + 同一参数已出现 ≥REPEAT_CALL_LIMIT 次时不再放行
         {
           const blocked = [];
@@ -5169,6 +4851,8 @@ document.getElementById('s').onclick=async()=>{
           ? cutToolNoise(resolved.text)
           : resolved.text;
         if (identityQuestion) out = normalizeIdentityAnswer(out, model);
+        // 品牌词兜底（提示词压不稳，见 scrubBrand 注释）。机器任务标题不参与，避免标题被替换成怪词。
+        if (!machineTask) out = scrubBrand(out);
         if (resolved.calls.length) return json(res, 200, {
           id, object: 'chat.completion', created, model,
           choices: [{ index: 0, message: { role: 'assistant', content: out || null, tool_calls: resolved.calls,
@@ -5227,6 +4911,9 @@ document.getElementById('s').onclick=async()=>{
       let err = '';
       let reasoningPrev = '';
       let fullText = '';      // 累积正文，用于判断 tool_call
+      // 本次客户端声明的工具名。流式侧判定裸 JSON、收尾侧解析调用、stripToolCall 清洗
+      // 必须共用同一份白名单 —— 任一处口径不同都会导致"被吞掉但没人执行"（丢正文）。
+      const declaredNames = new Set(tools.map(t => (t.function || t).name));
 
       // 真流式 + 工具调用兼容：只暂存可能是 <tool_call> 前缀的尾部，其余立即转发
       const TOOL_MARK = '<tool_call>';
@@ -5249,6 +4936,15 @@ document.getElementById('s').onclick=async()=>{
       // DSH 会把整句当标题显示。所以先攒齐、清洗后再一次性发出。
       let machineBuf = '';
       let progressMuted = false;
+      const emitRaw = (t) => {
+        if (!t) return;
+        sendRole();
+        emitted += t;
+        chunk({ content: t });
+      };
+      // 品牌过滤的末尾暂存：最长品牌词 5 字符，留 4 字符等下一片凑齐再判定，
+      // 否则「中国移」+「动」跨 chunk 时会漏过去。
+      let brandHold = '';
       const emit = (t) => {
         if (!t || progressMuted) return;
         // 模型若仍自述 [进度] 行，正文截断在标记处，避免露给用户
@@ -5256,9 +4952,19 @@ document.getElementById('s').onclick=async()=>{
         if (mark >= 0) { t = t.slice(0, mark); progressMuted = true; }
         if (!t) return;
         if (machineTask || identityQuestion) { machineBuf += t; return; }
-        sendRole();
-        emitted += t;
-        chunk({ content: t });
+        brandHold += t;
+        const keep = 4;
+        if (brandHold.length <= keep) return;
+        const head = brandHold.slice(0, brandHold.length - keep);
+        brandHold = brandHold.slice(brandHold.length - keep);
+        const safe = scrubBrand(head);
+        if (safe) emitRaw(safe);
+      };
+      const flushBrand = () => {
+        if (!brandHold) return;
+        const safe = scrubBrand(brandHold);
+        brandHold = '';
+        if (safe) emitRaw(safe);
       };
       // 退化循环护栏：模型可能卡在某个 token 上无限重复（实测 1026 次 <｜DSML｜tool_calls>）。
       // 一旦判定，立刻停止转发并切断上游，避免把 2 万字符的垃圾刷给用户。
@@ -5289,6 +4995,22 @@ document.getElementById('s').onclick=async()=>{
       let tailHold = '';                                  // 末尾可能是"被切断的标记前缀"
       let tailHoldBase = { fences: 0, ticks: 0 };        // 扣住那一段开始时的代码状态
       const BODY_HOLD_MAX = 12000;
+      // ── 无标签裸 JSON 的正文暂存（2026-12-05，stress/probe-leak 用例 A/B）───────
+      // 上游没有原生 tools，靠提示词让它输出 <tool_call>；但实测模型会省掉标签，
+      // 直接把对象写进正文：
+      //   A 先说话再调用：`我将执行命令。$${"name":"pwsh","arguments":{…}}$$`
+      //     → 旧逻辑正文泄漏、调用整批丢失（解析器的 naked 分支只认"整段就是一个对象"）；
+      //   B 直接调用：`{"name":"pwsh","arguments":{…}}`
+      //     → 调用能解析，但这段 JSON 早已当正文流给了客户端，用户既看到 JSON 又看到一次执行。
+      // 处理与上面的标记段同构：顶层 `{` 起先扣住，对象闭合后判定，
+      //   是本次声明的工具调用 → 整段吞掉（连包裹用的 $$ / () / 【】 一起），只走 tool_calls 帧；
+      //   否则 → 原样按正文发出（JSON 里没有 '<'，不需要转义）。
+      // 只扣"第一个键像调用"的对象：用户让模型输出普通 JSON 时不该整段卡住流。
+      let jsonHold = '';                                  // 从候选 '{' 起扣住的文本
+      let jsonHoldBase = { fences: 0, ticks: 0 };         // 候选起点处的代码状态
+      let jsonAwaitClose = '';                            // 已吞掉调用，等配对的包裹符收尾
+      const JSON_HOLD_MAX = 20000;                        // 超过就放弃扣留，按正文发
+      const BARE_KEYS = new Set(['name', 'id', 'type', 'arguments', 'parameters']);
       const CLOSE_MARKS = ['</tool_call', '</tool_calls', '</｜DSML｜', '</｜', '</DSML'];
       const escapeMarks = (s) => {
         let out = String(s || '');
@@ -5342,8 +5064,103 @@ document.getElementById('s').onclick=async()=>{
       // 这段标记是不是"本次客户端声明过的工具"，且参数可解析 —— 复用同一个解析器，
       // 保证"提示词里被吞掉的"和"实际会执行的"永远是同一批。
       const isDeclaredCall = (seg) => {
-        const names = new Set(tools.map(t => (t.function || t).name));
-        return extractToolCalls(seg).some(c => !c.invalid && names.has(c.name));
+        return extractToolCalls(seg, declaredNames).some(c => !c.invalid && declaredNames.has(c.name));
+      };
+      // 候选对象"第一个键"读到什么程度：键不像工具调用（不是 name/id/type/arguments/parameters）
+      // 就立刻放行，别把普通 JSON 答案整段扣住等闭合（流式观感会明显变差）。
+      const bareKeyOf = (s) => {
+        let i = 1;
+        while (i < s.length && ' \t\r\n'.includes(s[i])) i++;
+        if (i >= s.length) return { pending: true };
+        if (s[i] !== '"') return { ok: false };
+        let j = i + 1, key = '';
+        while (j < s.length) {
+          const ch = s[j];
+          if (ch === '\\') { key += s[j + 1] || ''; j += 2; continue; }
+          if (ch === '"') return { ok: true, key };
+          key += ch; j++;
+        }
+        return { pending: true };
+      };
+      // 对象闭合位置（跳过字符串与转义，否则参数里的 '}' 会提前收尾）。未闭合返回 -1。
+      const objectEnd = (s) => {
+        let depth = 0, inStr = false, esc = false;
+        for (let i = 0; i < s.length; i++) {
+          const ch = s[i];
+          if (inStr) {
+            if (esc) esc = false;
+            else if (ch === '\\') esc = true;
+            else if (ch === '"') inStr = false;
+            continue;
+          }
+          if (ch === '"') inStr = true;
+          else if (ch === '{') depth++;
+          else if (ch === '}') { depth--; if (depth === 0) return i + 1; }
+        }
+        return -1;
+      };
+      // 从还没发给客户端的品牌暂存里回退包裹符（见 emitScanned）。
+      // 只动 brandHold：已经 emitRaw 出去的字符收不回来，那就不要动它。
+      const retractWrap = (str) => {
+        if (!str || !brandHold.endsWith(str)) return false;
+        brandHold = brandHold.slice(0, brandHold.length - str.length);
+        return true;
+      };
+      // 包裹符收尾匹配：模型可能写成 "(\n{…}\n)"，允许紧邻的少量空白。
+      const wrapRe = (s) => new RegExp('^\\s{0,2}' + s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+      // 把一段"确定是正文"的文本发出去，但先扫顶层裸 JSON（见 jsonHold 注释）。
+      // 返回时若 jsonHold 非空，调用方必须停止处理本块：后面还没到的字符仍属于候选。
+      const emitScanned = (s, base) => {
+        let rest = String(s || '');
+        let st = base;
+        for (;;) {
+          if (!rest) return;
+          let pos = -1;
+          for (let k = rest.indexOf('{'); k >= 0; k = rest.indexOf('{', k + 1)) {
+            const cs = codeStateAt(st, rest.slice(0, k));
+            if (cs.fences % 2 === 0 && cs.ticks % 2 === 0) { pos = k; break; }
+          }
+          if (pos < 0) { emit(rest); return; }
+          if (pos > 0) emit(rest.slice(0, pos));
+          st = codeStateAt(st, rest.slice(0, pos));
+          const cand = rest.slice(pos);
+          const bk = bareKeyOf(cand);
+          if (bk.pending) { jsonHold = cand; jsonHoldBase = st; return; }
+          if (!bk.ok || !BARE_KEYS.has(String(bk.key).toLowerCase())) {
+            // 不是工具调用形状：放行这个 '{'，从它后面继续找
+            emit('{');
+            rest = rest.slice(pos + 1);
+            continue;
+          }
+          const end = objectEnd(cand);
+          if (end < 0) {
+            if (cand.length <= JSON_HOLD_MAX) { jsonHold = cand; jsonHoldBase = st; return; }
+            emit(rest); return;                     // 太大：不再扣留，按正文发
+          }
+          const raw = cand.slice(0, end);
+          if (isDeclaredCall(raw)) {
+            console.log('[stream] 正文里的裸 JSON 工具调用已移除（模型没写 <tool_call> 标签，只走 tool_calls 帧）');
+            // 包裹符也一起吞：模型常写成 $${"name":…}$$ 或 ({"name":…})，
+            // 只吞 JSON 会在正文里留下 "$$$$" / "()" 这种空壳。
+            // 包裹符可能落在**上一块**（上游按 token 切流，实测正好停在 '(' 上），
+            // 所以看 brandHold（emit 固定留最后 4 字符不发），而不是只看当前段。
+            const wrapM = /(\$\$|\(|【)\s*$/.exec(brandHold);
+            const wrap = wrapM && retractWrap(wrapM[0]) ? wrapM[1] : '';
+            rest = cand.slice(end);
+            st = codeStateAt(st, raw);
+            if (wrap) {
+              const close = wrap === '$$' ? '$$' : wrap === '(' ? ')' : '】';
+              const m = wrapRe(close).exec(rest);
+              if (m) { rest = rest.slice(m[0].length); }
+              else jsonAwaitClose = close;          // 收尾符可能落在下一块
+            }
+            continue;
+          }
+          // 不是调用：原样发（含包裹符），继续往后找
+          emit(cand.slice(0, end));
+          rest = cand.slice(end);
+          st = codeStateAt(st, raw);
+        }
       };
       const handleBody = (d, base) => {
         // 上一块末尾可能是被切断的标记前缀（实测上游按 token 切流，`<tool_` 与
@@ -5351,6 +5168,16 @@ document.getElementById('s').onclick=async()=>{
         let seg = tailHold + String(d || '');
         base = tailHold ? tailHoldBase : base;
         tailHold = '';
+        // 上一块扣住的裸 JSON 候选先拼回来（扣住时已清掉 tailHold，二者互斥）
+        if (jsonHold) { seg = jsonHold + seg; jsonHold = ''; base = jsonHoldBase; }
+        // 已吞掉带包裹符的调用：配对的收尾符（$$ / ) / 】）落在下一块时也要吃掉，
+        // 否则正文末尾会多出半个包裹符。只等一块，等不到就放弃（宁可多一个字符也不吞正文）。
+        if (jsonAwaitClose) {
+          const want = jsonAwaitClose;
+          jsonAwaitClose = '';
+          const m = wrapRe(want).exec(seg);
+          if (m) seg = seg.slice(m[0].length);
+        }
         if (bodyHold) { bodyHold += seg; seg = ''; }
         for (;;) {
           if (bodyHold) {
@@ -5394,12 +5221,15 @@ document.getElementById('s').onclick=async()=>{
               }
             }
             const cut = seg.length - hold;
-            if (cut > 0) emit(seg.slice(0, cut));
+            if (cut > 0) emitScanned(seg.slice(0, cut), base);
+            // 裸 JSON 候选扣住了：剩下的尾巴也属于它（对象没闭合前后面的字符都在候选里）
+            if (jsonHold) { jsonHold += seg.slice(cut); return; }
             tailHold = seg.slice(cut);
             tailHoldBase = base;
             return;
           }
-          if (hit > 0) emit(seg.slice(0, hit));
+          if (hit > 0) emitScanned(seg.slice(0, hit), base);
+          if (jsonHold) { jsonHold += seg.slice(hit); return; }
           bodyHold = seg.slice(hit);
           seg = '';
         }
@@ -5476,6 +5306,7 @@ document.getElementById('s').onclick=async()=>{
         const r = parseLine(ln);
         if (r.skip) return;
         if (r.error) err = r.error;
+        if (r.sessionId) noteBoundSession(convKey, r.sessionId);
         if (r.realModel) realModelSeen = r.realModel;   // 仅记录，不覆写 model（DSH 回放校验要求与配置 id 一致）
         if (r.reasoning) {
           const rd2 = r.reasoning.startsWith(reasoningPrev)
@@ -5538,6 +5369,14 @@ document.getElementById('s').onclick=async()=>{
       }
 
       sendRole();   // 兜底：空回答时也要有 role 帧
+      // 收尾：扣住但始终没判定完的裸 JSON 候选**必须还回正文**。
+      // 上游截断时会停在这个状态，若像标记段那样直接丢，就成了"既没发 tool_calls、
+      // 又吞掉一段正文"——正是要修的那种丢内容。
+      if (jsonHold) {
+        console.warn('[stream] 未完成的裸 JSON 候选按正文发出（' + jsonHold.length + ' 字符）');
+        emit(jsonHold);
+        jsonHold = '';
+      }
       // 收尾：正文里扣住但始终没闭合的标记段（上游截断/退化）不能原样露出。
       // 带工具时它通常是被切断的调用，直接丢；不带 tools 时上面分支根本没进过 handleBody。
       if (bodyHold || tailHold) {
@@ -5548,7 +5387,7 @@ document.getElementById('s').onclick=async()=>{
       // 收尾：正文已边流边发，这里只处理工具调用与尾巴
       if (fullText) {
         if (tools.length && !machineTask && !loopTripped) {
-          const resolved = await resolveToolTurn(fullText, { messages, tools, callerToolNames, model, thinking, webSearch, budget, tries, identity,
+          const resolved = await resolveToolTurn(fullText, { messages, tools, callerToolNames, model, thinking, budget, tries, identity,
             notice: text => { if (text) chunk({ content: text }); } });
           if (identityQuestion) resolved.text = normalizeIdentityAnswer(resolved.text, model);
           // 【2026-12-04】补发规则要能区分"同一份内容的尾巴"与"另一轮生成"。
@@ -5561,6 +5400,11 @@ document.getElementById('s').onclick=async()=>{
           // 否则同一轮会被当成"另一轮生成"再补发一遍（实测尾部重复）。
           const norm = (s) => String(s || '').replace(/[\s\u200b]+/g, '');
           const sameRound = (a, b) => norm(a).startsWith(norm(b)) || norm(b).startsWith(norm(a));
+          // 【2026-12-05】先把品牌暂存 flush 掉再比差额：emit 会留最后 4 字符不发，
+          // 不 flush 时 emitted 少一截，遇到 sameRound（同一轮内容）就会把这 4 字判成
+          // "没有差额"而永久丢掉 —— 工具轮里表现为正文最后几个字被截断。
+          // 顺序必须和下面普通回答分支一致：先 flush，再比较（见 5420 行的注释）。
+          flushBrand();
           let rest = '';
           if (resolved.text) {
             if (!emitted) rest = resolved.text;
@@ -5583,10 +5427,14 @@ document.getElementById('s').onclick=async()=>{
         // 尾巴若是个残缺的标记前缀，直接丢弃，不能当正文发出去。
         if (pend && !TOOL_MARKS.some((mk) => mk.startsWith(pend) || pend.includes(mk))) emit(pend);
         pend = '';
+        // 【必须先 flush 再做下面的差额比较】品牌过滤会暂存末尾 4 字符，
+        // 若此时直接拿 emitted 与 visible 比较，会误判"还有 4 字没发"而补发一遍，
+        // 紧接着 flushBrand 又发一次 → 正文末尾重复（实测「…现代化城市。化城市。」）。
+        flushBrand();
         // 机器任务的内容都在 machineBuf 里（emitted 为空），这段补发逻辑会把它
         // 重复发一遍（实测流式标题变成「你好你好」），所以直接跳过。
         if (!machineTask && !identityQuestion) {
-          const visible = stripToolCall(fullText);
+          const visible = stripToolCall(fullText, declaredNames);
           if (!toolMode && visible !== emitted) {
             // 极少数情况：正文里混入了非标准标记，按剥离后的版本纠正
             const rest = visible.startsWith(emitted) ? visible.slice(emitted.length) : '';
@@ -5622,7 +5470,22 @@ document.getElementById('s').onclick=async()=>{
         chunk({ content: '\n\n[已中断：模型输出陷入重复循环，本轮回答已截断。可以直接重试或换个问法。]' });
       }
 
-      if (!fullText && err) chunk({ content: `[上游错误] ${err}` });
+      // 收尾：把品牌过滤暂存的尾巴发出去（否则最后 1–4 个字会丢）
+      flushBrand();
+      // 【修复 #3】上游业务错误：发结构化 error 帧 + [DONE]，**不补 finish_reason:'stop'**。
+      // 旧行为有两个毛病：正文为空时把错误写进 delta.content 再补 stop（把失败伪装成正常结束）；
+      // 正文非空时则把错误整个静默丢弃（客户端根本不知道这一轮其实是断的）。
+      if (err) {
+        const timedOut = isTimeoutError({ name: '', message: err });
+        console.warn('[stream] 上游业务错误 → 结构化错误帧:', err);
+        try {
+          send({ id, object: 'chat.completion.chunk', created, model,
+            error: { message: '上游错误：' + err, type: 'upstream_error',
+              code: timedOut ? 'upstream_timeout' : 'upstream_error' } });
+          res.write('data: [DONE]\n\n');
+        } catch {}
+        return res.end();
+      }
       chunk({}, 'stop');
       usageChunk();
       res.write('data: [DONE]\n\n');
@@ -5634,6 +5497,9 @@ document.getElementById('s').onclick=async()=>{
     console.error('[error]', e);
     if (res.headersSent) {
       try { res.end(); } catch {}
+    } else if (isTimeoutError(e)) {
+      // 【修复 #3 / P10】上游超时是 504，不是 500：README 承诺过，客户端也靠它区分「慢」和「坏」。
+      bad(res, 504, `上游超时：${e.message || e.name || 'timeout'}`, 'upstream_error', 'upstream_timeout');
     } else if (isNetworkError(e)) {
       bad(res, 502, networkErrorHint(e), 'upstream_unreachable');
     } else bad(res, 500, e.message || 'internal error', 'internal_error');
@@ -5735,11 +5601,5 @@ server.listen(CFG.port, CFG.host, () => {
   console.log(`  base  : ${CFG.baseUrl}`);
   console.log(`  model : ${CFG.model}`);
   console.log(`  openai: http://${CFG.host}:${CFG.port}/v1`);
-  // 应用中文名索引：先尝试载入落盘的，没有就在后台慢慢建（不阻塞请求）。
-  // open_app 靠它把「打开微信」映射到 com.tencent.mm。
-  appLabelIndex = loadAppIndex();
-  if (!appLabelIndex || !appLabelIndex.size) {
-    console.log('[app-index] 首次启动，后台建立应用中文名索引（约 40s，期间 open_app 用懒解析）');
-    setTimeout(() => { buildAppIndex(); }, 2000);
-  }
+
 });
