@@ -5217,7 +5217,20 @@ document.getElementById('s').onclick=async()=>{
           console.warn(`[loop-guard] 检测到模型退化循环（已输出 ${fullText.length} 字符），停止转发`);
           return;
         }
-        if (!tools.length) { emit(delta); return; }
+        if (!tools.length) {
+          // 【2026-12-04】没有 tools 时也必须清洗标记：实测模型会直接吐出
+          // `<｜｜DSML｜｜ calls>` 或 `<tool_call>{…}</tool_call>` 原文，
+          // 客户端把整段当正文显示（用户截图里那坨 DSML 就是这么来的）。
+          // 顺序很重要：先整段清掉 DSML / tool_call 标签，再转义剩余标记文本；
+          // 反过来会把 '<' 换成带零宽空格的形态，正则就匹配不到了（实测踩过一次）。
+          let esc = delta
+            .replace(/<[^>]{0,80}DSML[^>]{0,40}>/gi, '')
+            .replace(/<\s*\/?\s*tool_call\s*>/gi, '');
+          for (const mk of TOOL_MARKS) esc = esc.split(mk).join(mk.replace('<', '<\u200b'));
+          fullText = fullText.split(delta).join(esc);   // 让收尾补发用同一份文本
+          emit(esc);
+          return;
+        }
         if (toolMode) return;
         // 【2026-12-04】判定简化：只有**整条消息以工具标记开头**才当作真调用。
         // 理由：我们的提示词要求"需要操作时立刻输出 <tool_call>"，真实调用总是开头；
