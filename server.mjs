@@ -1317,12 +1317,20 @@ function buildDialogue(messages, tools, { showTools = true, budget, machineTask 
   // 机器任务（生成标题等）不扮演云盘助手，否则模型会用助手口吻回话，
   // 那句话被 DSH 当成标题显示（实测标题永远是"好的，有什么可以帮您？"）。
   let systemPrompt = '';
-  if (process.env.SYS_MODE === 'passthrough' && sys.length) {
-    systemPrompt = sys.join('\n\n').trim();
+  const clientSys = sys.join('\n\n').trim();
+  if (process.env.SYS_MODE === 'passthrough' && clientSys) {
+    systemPrompt = clientSys;
   } else if (machineTask) {
     systemPrompt = buildMachineSystem();
-  } else {
+  } else if (process.env.SYS_MODE === 'replace') {
+    // 旧行为（保留兼容）：用内置指令覆盖客户端系统提示
     systemPrompt = buildOwnSystem();
+  } else {
+    // 【2026-12-04 修复】原来默认就是把客户端 system 消息**整个丢掉**，只发 buildOwnSystem()。
+    // 后果：任何角色扮演/风格/格式指令（客户端通过 system 传的）在上游根本看不到——
+    // GLM-5.3 表现成"忽略角色扮演提示词、犟嘴"。现在改为合并：内置纪律在前，
+    // 客户端指令在后（越靠后模型越倾向遵守）。
+    systemPrompt = [buildOwnSystem(), clientSys].filter(Boolean).join('\n\n');
   }
   // 身份层只加在对话任务上：机器任务（标题/摘要）必须保持极简口吻。
   if (identity && !machineTask) systemPrompt = [systemPrompt, identity].filter(Boolean).join('\n\n');
@@ -1888,6 +1896,112 @@ function collectImages(messages, { onlyLastUser = false, withIndex = false } = {
  *   写  POST /api/outer/assistant/chat/config       体含 modelType
  * 切换后立即生效，之后所有对话都用新模型。
  */
+/**
+ * 历史会话接口（2026-12-04 从前端 bundle 里挖出来的正式路径）：
+ *   · POST /api/outer/assistant/chat/v2/list        历史会话列表（sessionId/title/游标）
+ *   · POST /api/outer/assistant/chat/v2/contentList 单个会话内的消息
+ * 两者都要求 x-yun-api-version: v1 + x-yun-app-channel（upstreamHeaders 默认已是 v1）。
+ */
+// ---------- 会话历史归档（SESSION_ARCHIVE）----------
+// 【2026-12-04 实测依据】内联超 39.7K 必被上游拒绝；而文档附件不受提示词预算限制，
+// 60K/120K/250K 的 md 都能被读取——但模型只读**开头约 30–40K**。
+// 所以归档时必须在文件顶部放「关键事实/目录」，否则深处内容等于不可见。
+const SESSION_ARCHIVE = ['1','true','on','yes'].includes(String(process.env.SESSION_ARCHIVE || '').toLowerCase());
+// 【2026-12-04 用户要求】默认把请求绑定到**同一个上游会话**，不再每轮新建：
+//   · 上游自己保留上下文，我们只需发本轮消息（SESSION_DELTA），提示词更短 → 更快；
+//   · 会话 id 首次成功后写回 config.json，重启仍续同一会话；
+//   · 想每轮新开：SESSION_BIND=0（或请求里带 session_id="" 显式重置）。
+const SESSION_BIND = !['0','false','off','no'].includes(String(process.env.SESSION_BIND ?? '1').toLowerCase());
+const SESSION_DELTA = !['0','false','off','no'].includes(String(process.env.SESSION_DELTA ?? '1').toLowerCase());
+let boundSessionId = '';
+const ARCHIVE_THRESHOLD = Math.max(4000, Number(process.env.SESSION_ARCHIVE_THRESHOLD || 24000));
+const ARCHIVE_KEEP = Math.max(2000, Number(process.env.SESSION_ARCHIVE_KEEP || 24000));
+const ARCHIVE_MAX = Math.max(20000, Number(process.env.SESSION_ARCHIVE_MAX || 240000));
+// 归档后内联历史要大幅收缩：附件已经承载了细节，再把整段历史塞进提示词
+// 会让"70KB 附件 + 30K 内联"叠加，实测上游会中途关闭连接（other side closed）。
+const ARCHIVE_INLINE = Math.max(2000, Number(process.env.SESSION_ARCHIVE_INLINE || 8000));
+
+/** 把"较早的历史"整理成 md（顶部摘要 + 正文），返回上传结果或 null。 */
+async function archiveOlderHistory(messages) {
+  const rows = [];
+  let total = 0;
+  for (const m of messages || []) {
+    if (!m || m.role === 'system' || m.role === 'developer') continue;
+    const t = contentToText(m.content).trim();
+    if (!t) continue;
+    rows.push({ role: m.role, text: t });
+    total += t.length;
+  }
+  if (total <= ARCHIVE_THRESHOLD) return null;
+  // 从后往前保留最近 ARCHIVE_KEEP 字，其余归档
+  let keep = 0, cut = rows.length;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    keep += rows[i].text.length;
+    if (keep > ARCHIVE_KEEP) { cut = i + 1; break; }
+    cut = i;
+  }
+  const older = rows.slice(0, cut);
+  if (!older.length) return null;
+  // 置顶事实：**收全部用户消息**（不是最近 20 条）——否则长历史里中段的关键信息会被漏掉
+  //（实测 60 轮 195K 时，代号在中段就答不出来）。每条截 120 字，总长限制 8000 字。
+  const factRows = [];
+  let factLen = 0;
+  for (const r of older) {
+    if (r.role !== 'user') continue;
+    const line = '- ' + r.text.replace(/\s+/g, ' ').slice(0, 120);
+    if (factLen + line.length > 8000) break;
+    factRows.push(line); factLen += line.length;
+  }
+  const facts = factRows;
+  let body = older.map((r) => `【${r.role === 'user' ? '用户' : r.role === 'assistant' ? '助手' : '工具'}】${r.text}`).join('\n\n');
+  if (body.length > ARCHIVE_MAX) body = body.slice(0, ARCHIVE_MAX) + '\n\n…（归档超长，以下省略）';
+  const md = [
+    '# 会话历史归档（较早部分，自动生成）',
+    '',
+    '## 关键事实（置顶，回答时优先参考这一段）',
+    ...(facts.length ? facts : ['- （较早历史里没有用户消息）']),
+    '',
+    `## 正文（共 ${older.length} 条，约 ${body.length} 字）`,
+    '',
+    body,
+  ].join('\n');
+  try {
+    const buf = Buffer.from(md, 'utf8');
+    const up = await uploadBuffer(buf, `history_${crypto.createHash('sha256').update(buf).digest('hex').slice(0, 8)}.md`, 'text/markdown');
+    console.log(`[archive] 历史超限 → 已归档 ${older.length} 条/${md.length} 字 → ${up.fileId}${up.cached ? '（命中缓存）' : ''}`);
+    return { fileId: up.fileId, name: 'history-archive.md', size: buf.length };
+  } catch (e) {
+    console.warn('[archive] 归档失败（本轮回退为纯内联）:', e.message);
+    return null;
+  }
+}
+
+/** 绑定会话还没建立时，从历史列表里认领最新那个并持久化（只会在首轮发生一次）。 */
+async function adoptBoundSession() {
+  try {
+    const r = await aiHistory('/v2/list', { userId: CFG.userId, sourceChannel: CFG.sourceChannel, pageNum: 1, pageSize: 1 });
+    const list = (r.json && r.json.data && r.json.data.list) || [];
+    const sid = list[0] && list[0].sessionId;
+    if (!sid) return;
+    boundSessionId = String(sid);
+    CFG.sessionId = boundSessionId;
+    persistConfig({ sessionId: boundSessionId });
+    console.log(`[session] 已绑定会话 ${boundSessionId}（后续请求默认续用它；SESSION_BIND=0 可关闭）`);
+  } catch (e) { console.warn('[session] 认领会话失败（不影响本轮）:', e.message); }
+}
+
+async function aiHistory(path, body) {
+  const tid = crypto.randomUUID();
+  const h = upstreamHeaders(tid);
+  delete h.Accept;                       // 这两个接口返回 JSON，不是 SSE
+  const r = await fetch(`${CFG.baseUrl}/api/outer/assistant/chat${path}`, {
+    method: 'POST', headers: h, body: JSON.stringify(body), signal: withTimeout(TIMEOUT_API_MS),
+  });
+  const txt = await r.text();
+  let j = null; try { j = JSON.parse(txt); } catch {}
+  return { status: r.status, json: j, text: txt };
+}
+
 async function aiConfig(path, body) {
   const tid = crypto.randomUUID();
   const h = upstreamHeaders(tid);
@@ -2240,7 +2354,7 @@ function estimateTokens(text) {
   return Math.max(1, Math.ceil(n));
 }
 
-async function openUpstream({ build, model, thinking, webSearch, imageFileIds, documents, budget, tries, clientSignal, ensureModel, needsModelLock }) {
+async function openUpstream({ build, model, thinking, webSearch, imageFileIds, documents, budget, tries, clientSignal, ensureModel, needsModelLock, sessionId }) {
   let b = Math.max(MIN_BUDGET, Number(budget) || MIN_BUDGET);
   const hadAttachments = !!((imageFileIds && imageFileIds.length) || (documents && documents.length));
   let defuse = null;          // 卡片重试①：改写文本（句尾补「本轮没有附件」+ 截图→屏幕截图）
@@ -2262,7 +2376,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
       }
       tries.left--; tries.used++;
     }
-    const send = () => callUpstream({ prompt, systemPrompt: sink.systemPrompt || '', model, thinking, webSearch, imageFileIds, documents, forceLlm, signal: clientSignal });
+    const send = () => callUpstream({ prompt, systemPrompt: sink.systemPrompt || '', model, thinking, webSearch, imageFileIds, documents, forceLlm, signal: clientSignal, sessionId });
     // 首个尝试：只有**确实需要切换模型/思考**时才加锁并串行。
     // 早先对所有首个尝试都加锁，锁会一直持有到上游返回首字节（几百毫秒到数秒），
     // 并发时把后来的请求排住（实测 3 并发有 2 个等满 4s 超时才放行）。
@@ -4145,6 +4259,96 @@ document.getElementById('s').onclick=async()=>{
 
     // OpenAI 兼容的文件上传：POST /v1/files {filename, data(base64)} 或 {filename, url}
     // 走个人云盘上传链路，返回的 fileId 可直接用于聊天附件。
+    // ---------- 历史会话（2026-12-04 新增）----------
+    // GET  /v1/sessions?page=1&size=20            列出云盘助手的历史会话
+    // GET  /v1/sessions/<id>/messages?size=50     读取某会话内的消息
+    // POST /v1/sessions/<id>/messages  {content}  往该会话追加一条消息（走正常对话通道，session_id 透传）
+    if (p === '/v1/sessions' || p === '/sessions') {
+      const q = u.searchParams;
+      const r = await aiHistory('/v2/list', {
+        userId: CFG.userId, sourceChannel: CFG.sourceChannel,
+        pageNum: Number(q.get('page') || 1), pageSize: Number(q.get('size') || 20),
+        ...(q.get('cursor') ? { nextPageCursor: q.get('cursor') } : {}),
+      });
+      if (!r.json || r.json.success !== true) {
+        return bad(res, 502, (r.json && r.json.message) || r.text.slice(0, 200) || '历史会话获取失败', 'upstream_error');
+      }
+      const list = (r.json.data && r.json.data.list) || [];
+      return json(res, 200, {
+        object: 'list',
+        data: list.map((it) => ({
+          id: String(it.sessionId || ''),
+          title: String(it.title || '').slice(0, 120),
+          updatedAt: it.updateTime || it.createTime || null,
+          raw: undefined,
+        })).filter((x) => x.id),
+        nextCursor: (r.json.data && r.json.data.nextPageCursor) || null,
+      });
+    }
+    {
+      const mm = /^\/v1\/sessions\/([^/]+)\/messages$/.exec(p);
+      if (mm) {
+        const sid = decodeURIComponent(mm[1]);
+        if (req.method === 'GET') {
+          const q = u.searchParams;
+          const r = await aiHistory('/v2/contentList', {
+            userId: CFG.userId, sourceChannel: CFG.sourceChannel, sessionId: sid,
+            pageNum: Number(q.get('page') || 1), pageSize: Number(q.get('size') || 50),
+          });
+          if (!r.json || r.json.success !== true) {
+            return bad(res, 502, (r.json && r.json.message) || r.text.slice(0, 200) || '会话内容获取失败', 'upstream_error');
+          }
+          const list = (r.json.data && r.json.data.list) || [];
+          return json(res, 200, {
+            object: 'list', sessionId: sid,
+            data: list.map((it) => ({
+              id: String(it.dialogueId || ''),
+              role: 'user',
+              content: String((it.dialogueInputInfo && it.dialogueInputInfo.dialogue) || '').slice(0, 20000),
+              createdAt: it.createTime || it.updateTime || null,
+            })),
+          });
+        }
+        if (req.method === 'POST') {
+          const b = await readBody(req);
+          const content = String(b.content || b.message || '').trim();
+          if (!content) return bad(res, 400, 'content is required', 'invalid_request_error');
+          // 复用正常对话通道：带上 session_id 后上游会把这条写进该历史会话
+          // 这个分支在 chat 分支之外，相关变量不存在——在本作用域内自建
+          const sessModel = resolveModel('');
+          const sessTries = makeRetryBudget();
+          const up = await openUpstream({
+            build: () => content, model: sessModel, thinking: false, webSearch: false,
+            budget: await contextBudget(sessModel), tries: sessTries,
+            sessionId: sid, imageFileIds: [], documents: [],
+          });
+          if (!up.ok) return bad(res, up.status || 502, up.msg || '发送失败', 'upstream_error', up.code || null);
+          let text = '';
+          const dec0 = new TextDecoder();
+          let buf0 = up.pre || '';
+          const eat = (ln) => {
+            if (!ln.startsWith('data:')) return;
+            try {
+              const j = JSON.parse(ln.slice(5).trim());
+              const t = j && j.data && j.data.flowResult && j.data.flowResult.outContent;
+              if (t) text += t;
+            } catch {}
+          };
+          for (const ln of buf0.split(/\r?\n/)) eat(ln);
+          // openUpstream 返回的 rd 已经是 ReadableStreamDefaultReader（不是流）
+          while (true) {
+            const { done, value } = await up.rd.read();
+            if (done) break;
+            buf0 += dec0.decode(value, { stream: true });
+            const lines = buf0.split(/\r?\n/); buf0 = lines.pop() || '';
+            for (const ln of lines) eat(ln);
+          }
+          if (buf0) eat(buf0);
+          return json(res, 200, { ok: true, sessionId: sid, content: text.slice(0, 20000) });
+        }
+      }
+    }
+
     if ((p === '/v1/files' || p === '/files') && req.method === 'POST') {
       const b = await readBody(req);
       const name = String(b.filename || b.name || 'file.bin');
@@ -4341,6 +4545,27 @@ document.getElementById('s').onclick=async()=>{
       const body = await readBody(req);
       let messages = body.messages || (body.prompt ? [{ role: 'user', content: body.prompt }] : []);
       if (!messages.length) return bad(res, 400, 'messages is required');
+      // ---- 会话绑定（默认开启）----
+      const explicitSid = String(body.session_id ?? body.sessionId ?? '').trim();
+      const boundSid = SESSION_BIND ? (explicitSid || boundSessionId || CFG.sessionId || '') : explicitSid;
+      // 历史里出现过附件（图/文档）时不裁剪：追问历史图片、附件归属判定都依赖完整消息列表
+      const historyHasAttachments = (() => { try { return collectImages(messages).length > 0; } catch { return true; } })();
+      const lastUserRaw = (() => { for (let i = messages.length - 1; i >= 0; i--) if (messages[i]?.role === 'user') return contentToText(messages[i].content); return ''; })();
+      const followUpAsk = IMAGE_FOLLOWUP_RE.test(lastUserRaw || '');
+      if (SESSION_BIND && SESSION_DELTA && boundSid && !historyHasAttachments && !followUpAsk
+          && body.session_id === undefined && body.sessionId === undefined) {
+        // 已绑定会话：上游自己有历史，只发本轮新消息，省掉整段历史的提示词开销
+        const start = currentTurnStart(messages);
+        const turnMsgs = messages.slice(start);
+        // 【关键】只有"本轮包含用户消息"才裁剪。工具续轮（assistant 工具调用 + 工具结果）里
+        // 一旦把前面裁掉，模型就看不到用户原始任务 —— 实测会回"这轮没有具体问题"，
+        // 并出现重复调用工具、回答半截（用户截图的症状）。
+        const turnHasUser = turnMsgs.some((m) => m && m.role === 'user');
+        if (turnHasUser && turnMsgs.length && turnMsgs.length < messages.length) {
+          console.log(`[session] 绑定会话 ${boundSid.slice(0, 12)}… → 只发本轮 ${turnMsgs.length}/${messages.length} 条（增量模式）`);
+          messages = turnMsgs;
+        }
+      }
       // 本次客户端请求的上游调用预算（含工具轮与三种重试），见 MAX_UPSTREAM_TRIES
       const tries = makeRetryBudget();
       // 客户端断开就把上游也掐掉（审计 R3：否则客户端早走了，上游还在生成）
@@ -4746,14 +4971,39 @@ document.getElementById('s').onclick=async()=>{
           }) + '\n');
         } catch (e) { console.warn('[dump] 写转储失败:', e.message); }
       }
+      // 会话历史超阈值 → 归档成 md 附件（顶部摘要保证深处信息可检索）
+      let archived = false;
+      if (SESSION_ARCHIVE) {
+        try {
+          const arch = await archiveOlderHistory(messages);
+          if (arch) {
+            archived = true;
+            documents.push(arch);
+            // 告诉模型附件里是什么：否则它可能只当普通附件、不去读顶部摘要
+            for (let i = messages.length - 1; i >= 0; i--) {
+              if (messages[i] && messages[i].role === 'user') {
+                const t = contentToText(messages[i].content);
+                messages[i] = { ...messages[i], content: t + '\n\n（较早的对话已归档为附件 history-archive.md；需要历史细节时请看该附件，优先参考其顶部「关键事实」。）' };
+                break;
+              }
+            }
+          }
+        } catch (e) { console.warn('[archive] 异常（忽略）:', e.message); }
+      }
+      // 归档生效时只保留很短的内联历史（细节都在附件里），避免附件+长提示词把上游压垮
+      const inlineBudget = archived ? Math.min(budget, ARCHIVE_INLINE) : budget;
+      if (SESSION_BIND && !boundSessionId) { boundSessionId = CFG.sessionId || ''; }
       const upRes = await openUpstream({
-        build: buildPrompt, model, thinking, webSearch, imageFileIds, documents, budget, tries, clientSignal,
+        build: buildPrompt, model, thinking, webSearch, imageFileIds, documents, budget: inlineBudget, tries, clientSignal,
         ensureModel: ensureModelForSend, needsModelLock,
+        sessionId: boundSid,
       });
       if (!upRes.ok) {
         if (!stream) return bad(res, upRes.status || 502, upRes.msg, 'upstream_error', upRes.code || null);
         return sseError(res, upRes.msg, model, id, created, upRes.code || 'upstream_error');
       }
+      // 首轮成功：认领刚创建的上游会话并持久化，之后默认续用它
+      if (SESSION_BIND && !boundSessionId) void adoptBoundSession();
       budget = upRes.budget;   // 降级后的预算要传给后续工具轮次
       dlog('upstream ok, budget', budget, 'pre', (upRes.pre || '').length);
 
@@ -4938,56 +5188,52 @@ document.getElementById('s').onclick=async()=>{
       const loopGuard = makeLoopGuard();
       let loopTripped = false;
 
+      // 代码块 / 行内代码状态（用于区分“真工具调用”和“示例里的标记文本”）
+      let codeFences = 0, codeTicks = 0;
+      const updateCodeState = (s) => {
+        let t = String(s || '');
+        const fences = t.match(/```/g);
+        if (fences) { codeFences += fences.length; t = t.split('```').join(''); }
+        const ticks = t.match(/`/g);
+        if (ticks) codeTicks += ticks.length;
+      };
+      const inQuotedCode = () => (codeFences % 2 === 1) || (codeTicks % 2 === 1);
+
       const pushText = (d) => {
         if (!d) return;
         if (loopTripped) return;          // 已判定退化：后续全部丢弃
-        fullText += d;
+        // 代码块/行内代码内的工具标记一律转义（插入零宽空格）后再累积，
+        // 保证「显示层」和「解析层」看到的是同一份文本 —— 否则示例会被当成真调用，
+        // 与已发出的正文打架，表现为正文被截断、尾部乱码。
+        updateCodeState(d);
+        const inQuote = inQuotedCode();
+        let delta = d;
+        if (inQuote) {
+          for (const mk of TOOL_MARKS) delta = delta.split(mk).join(mk.replace('<', '<\u200b'));
+        }
+        fullText += delta;
         if (loopGuard.feed(d)) {
           loopTripped = true;
           console.warn(`[loop-guard] 检测到模型退化循环（已输出 ${fullText.length} 字符），停止转发`);
           return;
         }
-        if (!tools.length) { emit(d); return; }
-        // 带 tools 时，正文若以 { 开头，极可能是工具调用的 JSON（上游有时不输出 <tool_call> 开标签）。
-        // 这种内容一律不流式发出，攒到收尾统一走 stripToolCall/router，避免把参数 JSON 漏给用户。
-        if (fullText.trimStart().startsWith('{')) { toolMode = true; return; }
+        if (!tools.length) { emit(delta); return; }
         if (toolMode) return;
-        pend += d;
-        // 命中任意工具标记（标准 <tool_call> 或上游原生 <｜｜DSML｜｜ …>）即停止转发正文，
-        // 否则整段推理过程连同标记会漏进正文（实测曾出现 <｜｜DSML｜｜ calls>）。
-        let hit = -1;
-        for (const mk of TOOL_MARKS) {
-          const k = pend.indexOf(mk);
-          if (k >= 0 && (hit < 0 || k < hit)) hit = k;
-        }
-        if (hit >= 0) {
-          emit(pend.slice(0, hit));
-          pend = '';
+        // 【2026-12-04】判定简化：只有**整条消息以工具标记开头**才当作真调用。
+        // 理由：我们的提示词要求"需要操作时立刻输出 <tool_call>"，真实调用总是开头；
+        // 而正文里出现的标记（解释、示例）一律按文本处理，绝不再吞掉后半段正文
+        // （用户截图：正文停在“模型只输出 `”，就是旧逻辑把它当调用切断了）。
+        const head = fullText.trimStart();
+        if (/^<?[|<｜]*(tool_call|DSML)/i.test(head)) {
           toolMode = true;
           return;
         }
-        // 无标签的裸 JSON 工具调用：同样从签名处截断
-        for (const mk of CALL_JSON_MARKS) {
-          const k = pend.indexOf(mk);
-          if (k >= 0) {
-            emit(pend.slice(0, k));
-            pend = '';
-            toolMode = true;
-            return;
-          }
-        }
-        // 更宽的一层：行首（或开头）出现 "{" 就暂停流式。工具调用的 JSON 对象总是这样开头，
-        // 而正常回答里的 JSON 代码块只会在收尾时统一补发（不会丢，只是晚一点）。
-        {
-          const m = /(?:^|\n)[ \t]*\{/.exec(pend);
-          if (m) {
-            const brace = pend.indexOf('{', m.index);
-            if (brace > 0) emit(pend.slice(0, brace));
-            pend = '';
-            toolMode = true;
-            return;
-          }
-        }
+        // 开头还处在"疑似标记前缀"阶段（如 "<"、"<to"、"＜｜"）就先攒着，判定后再发，
+        // 否则 "<tool" 这几个字会先漏进正文（实测正文只剩 5 字）。
+        if (head.length <= 14 && /^[<\s｜|tool_callDSML]*$/i.test(head)) return;
+        emit(delta);
+        pend = '';
+        return;
         // 保留最长的「可能是标记前缀」的尾巴，其余立刻发出
         let hold = 0;
         for (const mk of TOOL_MARKS.concat(CALL_JSON_MARKS)) {
