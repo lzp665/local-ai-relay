@@ -4325,7 +4325,10 @@ document.getElementById('s').onclick=async()=>{
           const ccreated = Math.floor(Date.now() / 1000);
           const reply = '已清除';
           console.log(`[clear-ctx] 命中清除指令，不转发上游；本次丢弃历史 ${messages.length - 1} 条`);
-          if (body.stream === false) {
+          // 【2026-12-05 修复 #2】按 OpenAI 规范，`stream` 省略时视为 false（非流式）。
+          // 旧代码写的是 `body.stream === false`，于是"不传"会落到 SSE 分支，
+          // 省略该字段的客户端会拿到 text/event-stream 而解析失败（issue #2）。
+          if (body.stream !== true) {
             return json(res, 200, {
               id: cid, object: 'chat.completion', created: ccreated, model,
               choices: [{ index: 0, message: { role: 'assistant', content: reply }, finish_reason: 'stop' }],
@@ -4521,7 +4524,9 @@ document.getElementById('s').onclick=async()=>{
       const identity = machineTask ? '' : identityForRequest({ headers: req.headers, tools: incoming }, model);
       if (identity) dlog('identity layer on');
       const buildPrompt = (b, sink) => buildDialogue(messages, tools, { showTools: callerSentTools, budget: b, machineTask, sink, identity });
-      const stream = body.stream !== false;
+      // 【2026-12-05 修复 #2】OpenAI 规范里 `stream` 默认 false：只有显式 true 才走 SSE。
+      // 旧代码是 `body.stream !== false`（不传即 SSE），会让省略该字段的客户端解析失败。
+      const stream = body.stream === true;
       const requestedThinking = !!(body.reasoning_effort && body.reasoning_effort !== 'off');
       // auto 策略：按这条消息是否"值得思考"决定，避免简单请求也长篇大论地空想。
       // 取"最后一条用户消息"来判断是否值得思考。

@@ -140,7 +140,7 @@ Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机�
 |---|---|---|
 | GET | `/health` | 健康检查，含 `tokenExpiresAt`、`userIdConfigured` |
 | GET | `/v1/models` | 模型清单（优先上游实时列表） |
-| POST | `/v1/chat/completions` | 对话，支持 `tools`、`stream`、`reasoning_effort` |
+| POST | `/v1/chat/completions` | 对话，支持 `tools`、`stream`、`reasoning_effort`。`stream` **省略即视为 `false`**（返回 JSON），只有显式 `true` 才走 SSE |
 | POST | `/v1/files` | 上传文件，返回 `fileId` |
 | GET/POST | `/setup` | 接收令牌并写回配置（POST 默认仅回环地址，跨机需 `x-admin-token`；不受 `apiKey` 限制，取令牌链路不会被密钥卡死） |
 | POST | `/admin/token` | 更新 Authorization（需 `x-admin-token`） |
