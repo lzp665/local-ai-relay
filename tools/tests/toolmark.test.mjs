@@ -45,6 +45,15 @@ const CASES = {
   FRAGMENT2: { chunks: ['</｜｜DSML｜｜ invoke>'], expect: { calls: 0, noMarkup: true, empty: true } },
   // 反引号里引用协议 = 示例，必须按文本显示，绝不当调用执行
   QUOTED: { chunks: ['协议的写法是 `', '<tool_call>{"name":"bash","arguments":{}}</tool_call>', '` 这样。\n\n就这样。'], expect: { calls: 0, shownAsText: true } },
+  // 模型把换行写成 HTML 标签（`</br>` 是非法闭合，模型常写）：正文里必须还原成换行，
+  // 不能把字面标签甩给客户端（会话 b5a5c4e7 每段结尾都挂着它）。
+  BR_TAG: { chunks: ['第一句。</br>', '第二句。<br>', '第三句。<br/>', '结束。'], expect: { calls: 0, keeps: '结束', noBr: true } },
+  // 引用代码里的示例 + 紧跟着一个真调用：示例必须当文本、真调用必须执行。
+  // 这条专门盯"判定用的是标记出现那一刻的代码状态，而不是帧前/帧末状态"。
+  REF_THEN_CALL: { chunks: ['示例是 `', '<tool_call>{"name":"bash","arguments":{"description":"d","command":"pwd"}}</tool_call>', '`，下面真的调用：\n\n', CALL], expect: { calls: 1, keeps: '下面真的调用', shownAsText: true } },
+  // 【2026-12-05】围栏代码块里的调用示例：模型写文档/讲协议时会贴，
+  // 那段 JSON 完全合法、工具也已声明，旧逻辑会当成真调用整段吞掉（正文断在句中断）。
+  FENCED: { chunks: ['协议长这样：\n\n```\n', '<tool_call>{"name":"bash","arguments":{"description":"d","command":"pwd"}}</tool_call>', '\n```\n\n就这样。'], expect: { calls: 0, keeps: '就这样', shownAsText: true } },
   // 工具名不在声明里：不能执行，也不能把原文糊给用户，只留一句提示
   BAD_NAME: { chunks: ['先说结论。\n\n', '<tool_call>{"name":"not_a_tool","arguments":{}}</tool_call>'], expect: { calls: 0, noMarkup: true, noNotice: true, keeps: '先说结论' } },
   // 带属性写法（解析器不认）：同样只留提示
@@ -55,6 +64,12 @@ const CASES = {
   // 用户看到"先检查环境…"+ 一句内部提示，其实工具调成功了（DSH 侧 stopReason=toolUse）。
   // 现在必须：正文干净、调用照常发出、不出现任何内部提示。
   BROKEN_THEN_CALL: { chunks: ['先检查环境里有没有 JDK，以及所需工具是否齐全。\n\n', '<tool_call>我来检查一下环境。</tool_call>', '\n\n', CALL], expect: { calls: 1, noMarkup: true, keeps: '先检查环境', noNotice: true } },
+  // 【2026-12-05 线上真实形态，会话 f8caa019「自主运行JAR程序」】
+  // 模型把参数**平铺在顶层**、没有 arguments 字段。一个会话里三条调用全这样写，
+  // 旧解析全判废 → 一条都没执行 → 用户看到"接下来写一个工具"然后停住。
+  FLAT_ARGS: { chunks: ['先写源码。\n\n', '<tool_call>\n{"name":"write","file_path":"a.java","content":"class A{}"}\n</tool_call>'], expect: { calls: 1, keeps: '先写源码', noMarkup: true } },
+  // 同上，且混进 schema 未声明的 justification 字段（客户端 schema 不设 additionalProperties:false，应容忍）
+  FLAT_BASH: { chunks: ['确认环境。\n\n', '<tool_call>{"name":"bash","description":"d","command":"pwd","justification":"确认命令存在"}</tool_call>'], expect: { calls: 1, keeps: '确认环境', noMarkup: true } },
   // 模型写坏 JSON 转义（手写代码里的 \d 直接塞进字符串）：修一遍应能正常执行
   BAD_ESCAPE: { chunks: ['先写脚本。\n\n', '<tool_call>{"name":"write","arguments":{"file_path":"a.py","content":"re.compile(r\'\\d+\')"}}</tool_call>'], expect: { calls: 1, noMarkup: true, keeps: '先写脚本' } },
 };
@@ -162,6 +177,7 @@ async function main() {
       if (c.expect.shownAsText && !shown) problems.push('该按文本显示的标记被吞了');
       // 2026-12-05 起，被移除的坏块**不再**给用户看提示（只进日志），正文里出现这句就是回归
       if (c.expect.noNotice && /已自动移除|工具调用格式不合法/.test(text)) problems.push('正文里出现了内部提示（应只进日志）');
+      if (c.expect.noBr && /<\/?br\s*\/?>/i.test(text)) problems.push('正文里残留了 <br> 标签: ' + JSON.stringify(text.slice(0, 90)));
       if (c.expect.notice && !/已自动移除/.test(text)) problems.push('缺少「已自动移除」提示');
       if (c.expect.startsWith && !text.startsWith(c.expect.startsWith)) problems.push(`正文没有以「${c.expect.startsWith}」开头（实际 "${text.slice(0, 12)}"）`);
       if (c.expect.exactlyOnce) {
