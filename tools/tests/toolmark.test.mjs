@@ -35,16 +35,27 @@ const CASES = {
   LEADING: { chunks: [CALL], expect: { calls: 1, noMarkup: true, empty: true } },
   // 方言混写：开标签是 JSON 形式，收尾写成 DSML 的 parameter（线上踩过）
   MIXED_CLOSE: { chunks: ['先写源码。\n\n', '<tool_call>{"name":"bash","arguments":{"description":"d","command":"pwd"}}</｜｜DSML｜｜ parameter>'], expect: { calls: 1, keeps: '先写源码', noMarkup: true } },
+  // 参数里是裸换行（模型直接把多行命令塞进 JSON 字符串）：修一遍应能执行
+  MULTILINE: { chunks: ['先跑两行。\n\n', '<tool_call>{"name":"bash","arguments":{"description":"d","command":"echo a\necho b"}}</tool_call>'], expect: { calls: 1, noMarkup: true, keeps: '先跑两行' } },
+  // 首帧只有一个字符：旧的"疑似标记前缀"字符集含 D/S/M/L 等字母，会把开头的 D 吞掉，
+  // 收尾补发又把全文发一遍 → 正文重复（会话 a2519a9c）
+  FIRSTCHAR: { chunks: ['D', 'EX 解析器已写好，但有两处笔误。', '\n\n我先修正再跑。'], expect: { calls: 0, noMarkup: true, startsWith: 'DEX', exactlyOnce: '解析器已写好' } },
+  // 整条只有标记残片（模型流到这里就断了）：必须丢弃，不能当正文发出去
+  FRAGMENT: { chunks: ['<tool'], expect: { calls: 0, noMarkup: true, empty: true } },
+  FRAGMENT2: { chunks: ['</｜｜DSML｜｜ invoke>'], expect: { calls: 0, noMarkup: true, empty: true } },
   // 反引号里引用协议 = 示例，必须按文本显示，绝不当调用执行
   QUOTED: { chunks: ['协议的写法是 `', '<tool_call>{"name":"bash","arguments":{}}</tool_call>', '` 这样。\n\n就这样。'], expect: { calls: 0, shownAsText: true } },
-  // 工具名不在声明里：显示成文本，不能执行
-  BAD_NAME: { chunks: ['先说结论。\n\n', '<tool_call>{"name":"not_a_tool","arguments":{}}</tool_call>'], expect: { calls: 0, shownAsText: true } },
-  // 带属性写法（解析器不认）：显示成文本
-  ATTR: { chunks: ['先说明。\n\n', '<tool_call name="bash">{"name":"bash","arguments":{}}</tool_call>'], expect: { calls: 0, shownAsText: true } },
+  // 工具名不在声明里：不能执行，也不能把原文糊给用户，只留一句提示
+  BAD_NAME: { chunks: ['先说结论。\n\n', '<tool_call>{"name":"not_a_tool","arguments":{}}</tool_call>'], expect: { calls: 0, noMarkup: true, notice: true, keeps: '先说结论' } },
+  // 带属性写法（解析器不认）：同样只留提示
+  ATTR: { chunks: ['先说明。\n\n', '<tool_call name="bash">{"name":"bash","arguments":{}}</tool_call>'], expect: { calls: 0, noMarkup: true, notice: true, keeps: '先说明' } },
+  // 模型写坏 JSON 转义（手写代码里的 \d 直接塞进字符串）：修一遍应能正常执行
+  BAD_ESCAPE: { chunks: ['先写脚本。\n\n', '<tool_call>{"name":"write","arguments":{"file_path":"a.py","content":"re.compile(r\'\\d+\')"}}</tool_call>'], expect: { calls: 1, noMarkup: true, keeps: '先写脚本' } },
 };
 
 const TOOLS = [
   { type: 'function', function: { name: 'bash', description: 'run shell', parameters: { type: 'object', properties: { description: { type: 'string' }, command: { type: 'string' } }, required: ['description', 'command'] } } },
+  { type: 'function', function: { name: 'write', description: 'write file', parameters: { type: 'object', properties: { file_path: { type: 'string' }, content: { type: 'string' } }, required: ['file_path', 'content'] } } },
 ];
 
 const frame = (t, fin = '') => `data:${JSON.stringify({ success: true, code: 0, data: { flowResult: { outContent: t, reasoningContent: '', finishReason: fin, modelType: 'huoshan_deepseek_v4_1_flash' } } })}\n\n`;
@@ -142,6 +153,12 @@ async function main() {
       if (c.expect.noMarkup && hasRaw) problems.push('正文里出现了裸工具标记');
       if (c.expect.keeps && !text.includes(c.expect.keeps)) problems.push(`正文缺少「${c.expect.keeps}」`);
       if (c.expect.shownAsText && !shown) problems.push('该按文本显示的标记被吞了');
+      if (c.expect.notice && !/已自动移除/.test(text)) problems.push('缺少「已自动移除」提示');
+      if (c.expect.startsWith && !text.startsWith(c.expect.startsWith)) problems.push(`正文没有以「${c.expect.startsWith}」开头（实际 "${text.slice(0, 12)}"）`);
+      if (c.expect.exactlyOnce) {
+        const n = text.split(c.expect.exactlyOnce).length - 1;
+        if (n !== 1) problems.push(`「${c.expect.exactlyOnce}」出现 ${n} 次（应为 1，正文重复）`);
+      }
       if (c.expect.empty && text.trim()) problems.push(`正文应为空，实际 ${text.length} 字`);
       const mark = problems.length ? '❌' : '✅';
       console.log(`${mark} ${name.padEnd(15)} 正文=${String(text.length).padStart(4)}字 调用=${calls}${problems.length ? '  ← ' + problems.join('；') : ''}`);

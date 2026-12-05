@@ -87,11 +87,12 @@ start.cmd
 
 Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机），改用 `/setup` 手动粘贴。
 
-**Windows 上不可用的内置工具**：`open_app`、`list_apps`、读 mod jar 的 `javap` 系列——它们依赖 Android 的 `pm` / `am` / `dumpsys`。其余能力不受影响。
+**Windows 上不可用的内置工具**：读 mod jar 的 `javap` 系列——它依赖 Android 侧的 `dumpsys`/容器桥接。其余能力不受影响。
 
-> `open_app` 的中文名解析依赖 `app-label.mjs`（解析 APK 里的 AndroidManifest / resources.arsc）。
-> 少了这个文件会退化成"只认包名"，表现为「找不到应用」。启动 Activity 也是从 APK 的
-> `<activity>` + MAIN/LAUNCHER 解析出来的——`am start -p <pkg>` 在 Termux 上必然失败，必须用 `-n`。
+> **2026-12-05 变更**：`open_app`、`list_apps`、`web_search` 三个工具已整体移除，
+> 连同它们的应用名索引（`app-label.mjs` 不再被引用）、启动后台解析 APK 的任务、
+> 以及 `enableForceNetworkSearch` 的发送。代理现在**不会**自己发起任何联网搜索请求。
+> 需要这些能力时，由客户端侧自带同名工具（代理照常转发）。
 
 ---
 
@@ -285,7 +286,7 @@ bash tools/watch-live.sh /path/to/server.log
 | 清单注入 | 客户端传来的 `tools` 会被写进提示词，包含名称、参数名与 JSON Schema；预算不足时降级成 `名称(参数*)` 索引，必要时再展开高频工具 |
 | 模型输出 | 要求模型只输出 `<tool_call>{"name":"x","arguments":{…}}</tool_call>`，可连续多个；同时兼容 DeepSeek 原生 DSML 与裸 JSON 对象 |
 | 解析与校验 | 按客户端声明的 Schema 校验 required/type/enum；缺必填字段**要求模型重出**，不替它猜 |
-| 执行归属 | 9 个内置工具：`open_app`、`list_apps`、`web_search`（手机/网络类，代理自己执行）；`bash`、`run_cmd`、`read_file`、`write_file`、`list_dir`、`inspect_jar`（若客户端也声明了同名工具，**优先交给客户端**，避免抢活）。`DELEGATE_TOOLS=0` 可强制全部由代理执行 |
+| 执行归属 | 剩 6 个内置工具：`bash`、`run_cmd`、`read_file`、`write_file`、`list_dir`、`inspect_jar`——若客户端也声明了同名工具，**优先交给客户端**（避免抢活）；`DELEGATE_TOOLS=0` 可强制全部由代理执行。`open_app` / `list_apps` / `web_search` 已于 2026-12-05 移除 |
 | 结果回灌 | 客户端用 `role:"tool"` 回传，代理拼回上下文继续问，最多 `MAX_TOOL_ROUNDS`（默认 20）轮 |
 | 标记清洗 | 正文里残留的 `<tool_call>` / DSML 片段会被剥掉，不会漏给用户 |
 
@@ -410,8 +411,8 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 ## 目录结构
 
 ```
-server.mjs                  主程序（单文件，约 4900 行，零 npm 依赖）
-app-label.mjs               APK 解析（中文应用名 / 启动 Activity），open_app 依赖它
+server.mjs                  主程序（单文件，零 npm 依赖）
+app-label.mjs               APK 解析（中文应用名 / 启动 Activity）——open_app 移除后**已不再被引用**，保留仅备恢复
 start.sh                    Android/Termux 启动脚本
 start.ps1 / start.cmd       Windows 启动脚本
 config.example.json         配置模板
