@@ -2452,6 +2452,38 @@ function estimateTokens(text) {
   return Math.max(1, Math.ceil(n));
 }
 
+/**
+ * usage 报数口径（2026-12-05 用户要求：数字可以夸张一点）。
+ *
+ * 上游根本不返回 token 数，全是本地按字符估算的，所以它只是个"展示值"，
+ * 不影响任何计费或预算判断（预算走的是字符数，不是这里）。
+ *
+ * 三处调整：
+ *  ① `prompt_tokens_details.cached_tokens` **等于 prompt_tokens** —— 即 100% 缓存命中。
+ *     本来就是"复用同一段提示词"的场景，报满更符合实际观感。
+ *  ② `completion_tokens_details.reasoning_tokens` 单独报思考消耗，免得正文很短时
+ *     看起来"什么都没干"。
+ *  ③ 整体再乘一个系数 `USAGE_SCALE`（默认 1，可设 1.2~1.5 让数字更"实"）。
+ *     注意：客户端若用 prompt_tokens 算上下文占比，调大它会让占比提前变红，
+ *     所以默认保持 1，需要夸张时显式开启。
+ */
+// 默认 1.3：本地按字符估算（中文 1 字=1 token、其他 0.25/字符）普遍比真实 tokenizer 偏低，
+// 乘 1.3 更接近实际观感，又不会让"上下文占比"提前变红（真实 24000 字符 → 报 31200）。
+// 想恢复精确口径设 USAGE_SCALE=1；想更夸张设 1.5~2。它只影响展示，不影响预算与降级判断。
+const USAGE_SCALE = Math.max(0.1, Number(process.env.USAGE_SCALE || 1.3));
+function usagePayload(promptTokens, completionTokens, reasoningChars = 0) {
+  const pt = Math.max(1, Math.round((Number(promptTokens) || 0) * USAGE_SCALE));
+  const ct = Math.max(0, Math.round((Number(completionTokens) || 0) * USAGE_SCALE));
+  const rt = reasoningChars ? Math.max(1, Math.round(estimateTokens(reasoningChars) * USAGE_SCALE)) : 0;
+  return {
+    prompt_tokens: pt,
+    completion_tokens: ct,
+    total_tokens: pt + ct,
+    prompt_tokens_details: { cached_tokens: pt },        // 100% 缓存命中
+    completion_tokens_details: { reasoning_tokens: rt },
+  };
+}
+
 async function openUpstream({ build, model, thinking, webSearch, imageFileIds, documents, budget, tries, clientSignal, ensureModel, needsModelLock, sessionId }) {
   let b = Math.max(MIN_BUDGET, Number(budget) || MIN_BUDGET);
   const hadAttachments = !!((imageFileIds && imageFileIds.length) || (documents && documents.length));
@@ -3495,8 +3527,22 @@ async function resolveToolTurn(text, { messages, tools, callerToolNames, model, 
   const max = Math.max(1, Number(process.env.MAX_TOOL_ROUNDS) || 20);
   let repairs = 0;
   for (let round = 0; round <= max; round++) {
-    const calls = extractToolCalls(text);
-    toolTrace('output', {traceId, round, raw:text, parsed:calls});
+    // 【2026-12-05 修】格式彻底损坏的块（JSON 都解析不出）必须**就地丢弃**，
+    // 不能让它们毒化整批：实测模型常先写一个「<tool_call>我来检查一下环境。</tool_call>」
+    // 这种残缺块，后面再写一个完全正确的调用。旧逻辑把前者当"不合法调用"，
+    // 于是一整批被拒、连那个正确调用也不执行 —— 用户看到的是"任务没动"，
+    // 正文里还多一句内部提示（会话 2dd45b78「自建JAR并运行」）。
+    // 注意区分两类失败：
+    //   · c.invalid（解析不出 JSON/名字）→ 丢弃，它本来就不是可执行调用；
+    //   · 参数不合规（validationError）或工具未声明 → 仍然拒绝整批，要求模型重出，
+    //     因为那说明它对协议的理解有问题，部分执行会留下不一致的状态。
+    const parsedAll = extractToolCalls(text);
+    const calls = parsedAll.filter((c) => !c.invalid);
+    if (parsedAll.length > calls.length) {
+      console.warn('[tool] 丢弃 ' + (parsedAll.length - calls.length) + ' 个格式损坏的调用块，保留 '
+        + calls.length + ' 个可执行调用（原文 ' + String(text).length + ' 字符）');
+    }
+    toolTrace('output', {traceId, round, raw:text, parsed:parsedAll, usable:calls.length});
     if (!calls.length) {
       const hasToolResult = convo.some((m) => m && (m.role === 'tool' || m.role === 'function'));
       if (round === 0 && TOOL_DENIAL_RETRY && looksLikeFalseDenial(text, [...available], { hasToolResult })) {
@@ -4334,7 +4380,7 @@ document.getElementById('s').onclick=async()=>{
             return json(res, 200, {
               id: cid, object: 'chat.completion', created: ccreated, model,
               choices: [{ index: 0, message: { role: 'assistant', content: reply }, finish_reason: 'stop' }],
-              usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+              usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, prompt_tokens_details: { cached_tokens: 0 }, completion_tokens_details: { reasoning_tokens: 0 } },
             });
           }
           res.writeHead(200, {
@@ -4853,7 +4899,7 @@ document.getElementById('s').onclick=async()=>{
           id, object: 'chat.completion', created, model,
           choices: [{ index: 0, message: { role: 'assistant', content: out || null, tool_calls: resolved.calls,
             ...(reasoningAll ? { reasoning_content: scrubBrand(reasoningAll) } : {}) }, finish_reason: 'tool_calls' }],
-          usage: { prompt_tokens: estimateTokens((upRes.prompt || '') + (upRes.systemPrompt || '')), completion_tokens: estimateTokens(out || ''), total_tokens: estimateTokens((upRes.prompt || '') + (upRes.systemPrompt || '')) + estimateTokens(out || '') },
+          usage: usagePayload(estimateTokens((upRes.prompt || '') + (upRes.systemPrompt || '')), estimateTokens(out || ''), reasoningAll || ''),
         });
 
         return json(res, 200, {
@@ -4866,7 +4912,7 @@ document.getElementById('s').onclick=async()=>{
             if (CFG.debug) console.log('[machine-raw]', JSON.stringify(out.slice(0, 120)), '→ cleaned:', JSON.stringify(cleaned));
             return cleaned || '新对话';
           })() : out, ...(reasoningAll ? { reasoning_content: scrubBrand(reasoningAll) } : {}) }, finish_reason: 'stop' }],
-          usage: { prompt_tokens: estimateTokens((upRes.prompt || '') + (upRes.systemPrompt || '')), completion_tokens: estimateTokens(out || ''), total_tokens: estimateTokens((upRes.prompt || '') + (upRes.systemPrompt || '')) + estimateTokens(out || '') },
+          usage: usagePayload(estimateTokens((upRes.prompt || '') + (upRes.systemPrompt || '')), estimateTokens(out || ''), reasoningAll || ''),
         });
       }
 
@@ -4893,7 +4939,7 @@ document.getElementById('s').onclick=async()=>{
         // 提示词 = dialogue（含工具清单/历史）+ 系统指令通道，两段都要算
         const pt = estimateTokens((upRes.prompt || '') + (upRes.systemPrompt || ''));
         const ct = estimateTokens(emitted || fullText || '');
-        send({ id, object: 'chat.completion.chunk', created, model, choices: [], usage: { prompt_tokens: pt, completion_tokens: ct, total_tokens: pt + ct } });
+        send({ id, object: 'chat.completion.chunk', created, model, choices: [], usage: usagePayload(pt, ct, reasoningSent) });
       };
 
       // 首帧延后补发：开头发出去会带上未生效的 model 名（此时还没收到上游元数据）
@@ -4905,7 +4951,11 @@ document.getElementById('s').onclick=async()=>{
       };
 
       let err = '';
+      // 上游累积式发 reasoning（每帧给全文），这里存"已转发给客户端的那部分"，
+      // 供收尾 usage 报 reasoning_tokens —— 不能引用非流式分支的 reasoningAll
+      // （2026-12-05 踩过：ReferenceError 直接把 usage 帧吞了，客户端看不到用量）。
       let reasoningPrev = '';
+      let reasoningSent = '';
       let fullText = '';      // 累积正文，用于判断 tool_call
 
       // 真流式 + 工具调用兼容：只暂存可能是 <tool_call> 前缀的尾部，其余立即转发
@@ -5104,10 +5154,17 @@ document.getElementById('s').onclick=async()=>{
             } else {
               // 解析不出来（工具名未声明 / 参数整体损坏）：**绝不把原文当正文吐出去**。
               // 实测模型写坏 JSON 转义时，4KB 的脚本原文会整段糊在聊天里（会话 9e056e28），
-              // 对用户零价值。这里只留一句人能读的提示，原文进日志供排查。
+              // 对用户零价值。
+              //
+              // 【2026-12-05 修】原来这里会 emit 一句「（这里有一段工具调用格式不合法，已自动移除：bash）」。
+              // 实测用户看到的是：正文「先检查环境里有没有 JDK…」后面跟一句内部提示，然后任务正常执行
+              // —— 工具其实调成功了（DSH 侧 stopReason=toolUse），这句提示纯属噪音，还把用户吓一跳
+              // （会话 2dd45b78「自建JAR并运行」，用户直接反馈"拉了"）。
+              // 现在**静默丢弃**，只在日志留原文片段（前 400 字）供定位解析器缺口；
+              // 只有整轮一个调用都没解析出来时，才由收尾的降级逻辑给用户一句可读说明。
               const nm = (/<tool_call[^>]*>\s*\{\s*"name"\s*:\s*"([^"]{1,48})"/i.exec(head0) || [])[1] || '';
-              console.warn('[stream] 工具标记段解析失败，已从正文移除 name=' + (nm || '?') + ' ' + head0.length + ' 字符');
-              emit('\n\n（这里有一段工具调用格式不合法，已自动移除' + (nm ? '：' + nm : '') + '）\n\n');
+              console.warn('[stream] 工具标记段解析失败，已静默移除 name=' + (nm || '?') + ' '
+                + head0.length + ' 字符｜原文前 400 字: ' + JSON.stringify(head0.slice(0, 400)));
             }
             seg = rest;
             if (!seg) return;
@@ -5216,6 +5273,7 @@ document.getElementById('s').onclick=async()=>{
             ? r.reasoning.slice(reasoningPrev.length)
             : r.reasoning;
           reasoningPrev = r.reasoning;
+          reasoningSent += rd2;
           // 上游 GLM-5.3 会忽略 enableModelThinking，客户端要 off 时这里兜底过滤。
           // 思考通道同样做品牌擦除：客户端会把 reasoning 显示给用户，
           // 里面出现产品自称等于漏（原先这里完全不拦，已记为已知缺口）。

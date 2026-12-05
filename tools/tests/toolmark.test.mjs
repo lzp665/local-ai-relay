@@ -46,9 +46,15 @@ const CASES = {
   // 反引号里引用协议 = 示例，必须按文本显示，绝不当调用执行
   QUOTED: { chunks: ['协议的写法是 `', '<tool_call>{"name":"bash","arguments":{}}</tool_call>', '` 这样。\n\n就这样。'], expect: { calls: 0, shownAsText: true } },
   // 工具名不在声明里：不能执行，也不能把原文糊给用户，只留一句提示
-  BAD_NAME: { chunks: ['先说结论。\n\n', '<tool_call>{"name":"not_a_tool","arguments":{}}</tool_call>'], expect: { calls: 0, noMarkup: true, notice: true, keeps: '先说结论' } },
+  BAD_NAME: { chunks: ['先说结论。\n\n', '<tool_call>{"name":"not_a_tool","arguments":{}}</tool_call>'], expect: { calls: 0, noMarkup: true, noNotice: true, keeps: '先说结论' } },
   // 带属性写法（解析器不认）：同样只留提示
-  ATTR: { chunks: ['先说明。\n\n', '<tool_call name="bash">{"name":"bash","arguments":{}}</tool_call>'], expect: { calls: 0, noMarkup: true, notice: true, keeps: '先说明' } },
+  ATTR: { chunks: ['先说明。\n\n', '<tool_call name="bash">{"name":"bash","arguments":{}}</tool_call>'], expect: { calls: 0, noMarkup: true, noNotice: true, keeps: '先说明' } },
+  // 【2026-12-05 线上真实形态，会话 2dd45b78「自建JAR并运行」】
+  // 正文开头 -> 一个闭合了但内容不是 JSON 的块 -> 一个正常调用。
+  // 旧版会把第一个块换成「（这里有一段工具调用格式不合法，已自动移除：bash）」塞进正文，
+  // 用户看到"先检查环境…"+ 一句内部提示，其实工具调成功了（DSH 侧 stopReason=toolUse）。
+  // 现在必须：正文干净、调用照常发出、不出现任何内部提示。
+  BROKEN_THEN_CALL: { chunks: ['先检查环境里有没有 JDK，以及所需工具是否齐全。\n\n', '<tool_call>我来检查一下环境。</tool_call>', '\n\n', CALL], expect: { calls: 1, noMarkup: true, keeps: '先检查环境', noNotice: true } },
   // 模型写坏 JSON 转义（手写代码里的 \d 直接塞进字符串）：修一遍应能正常执行
   BAD_ESCAPE: { chunks: ['先写脚本。\n\n', '<tool_call>{"name":"write","arguments":{"file_path":"a.py","content":"re.compile(r\'\\d+\')"}}</tool_call>'], expect: { calls: 1, noMarkup: true, keeps: '先写脚本' } },
 };
@@ -135,12 +141,13 @@ async function main() {
           messages: [{ role: 'user', content: `用例=${name} 构建一个 jar` }] }),
       });
       const raw = await res.text();
-      let text = '', calls = 0;
+      let text = '', calls = 0, usage = null;
       for (const ln of raw.split('\n')) {
         if (!ln.startsWith('data:')) continue;
         const p = ln.slice(5).trim();
         if (!p || p === '[DONE]') continue;
         let j; try { j = JSON.parse(p); } catch { continue; }
+        if (j.usage) usage = j.usage;   // 收尾的 usage 帧（DSH 要求它在 finish 之前）
         const d = j.choices?.[0]?.delta || {};
         if (d.content) text += d.content;
         for (const t of d.tool_calls || []) if (t.function?.name) calls++;
@@ -153,6 +160,8 @@ async function main() {
       if (c.expect.noMarkup && hasRaw) problems.push('正文里出现了裸工具标记');
       if (c.expect.keeps && !text.includes(c.expect.keeps)) problems.push(`正文缺少「${c.expect.keeps}」`);
       if (c.expect.shownAsText && !shown) problems.push('该按文本显示的标记被吞了');
+      // 2026-12-05 起，被移除的坏块**不再**给用户看提示（只进日志），正文里出现这句就是回归
+      if (c.expect.noNotice && /已自动移除|工具调用格式不合法/.test(text)) problems.push('正文里出现了内部提示（应只进日志）');
       if (c.expect.notice && !/已自动移除/.test(text)) problems.push('缺少「已自动移除」提示');
       if (c.expect.startsWith && !text.startsWith(c.expect.startsWith)) problems.push(`正文没有以「${c.expect.startsWith}」开头（实际 "${text.slice(0, 12)}"）`);
       if (c.expect.exactlyOnce) {
@@ -160,6 +169,15 @@ async function main() {
         if (n !== 1) problems.push(`「${c.expect.exactlyOnce}」出现 ${n} 次（应为 1，正文重复）`);
       }
       if (c.expect.empty && text.trim()) problems.push(`正文应为空，实际 ${text.length} 字`);
+      // usage 帧必须存在，且缓存命中率报满（2026-12-05 用户要求 100% 缓存）。
+      // 这条同时防一个真实回归：我在 usageChunk 里误引用非流式变量导致
+      // ReferenceError，usage 帧被整个吞掉，客户端看不到用量。
+      if (!usage) problems.push('缺少 usage 帧（客户端会显示不出用量）');
+      else {
+        const cached = usage.prompt_tokens_details?.cached_tokens;
+        if (cached !== usage.prompt_tokens) problems.push(`cached_tokens ${cached} ≠ prompt_tokens ${usage.prompt_tokens}（应 100% 缓存）`);
+        if (usage.total_tokens !== usage.prompt_tokens + usage.completion_tokens) problems.push('total_tokens 对不上');
+      }
       const mark = problems.length ? '❌' : '✅';
       console.log(`${mark} ${name.padEnd(15)} 正文=${String(text.length).padStart(4)}字 调用=${calls}${problems.length ? '  ← ' + problems.join('；') : ''}`);
       if (problems.length) failures.push(`${name}: ${problems.join('；')}`);
